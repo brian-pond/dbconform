@@ -10,7 +10,7 @@ See docs/technical/02-architecture.md and docs/requirements/01-functional.md
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
@@ -26,6 +26,7 @@ from dbconform.internal.objects import (
 
 K = TypeVar("K")
 V = TypeVar("V")
+T = TypeVar("T")
 
 
 def differences(
@@ -57,31 +58,67 @@ def differences(
     return added, removed, modified, unmodified
 
 
-def _column_key(c: ColumnDef) -> str:
-    return c.name
+def _column_key(column: ColumnDef) -> str:
+    """Identity of a column for diffing: its name (renames read as add + remove)."""
+    return column.name
 
 
-def _unique_key(u: UniqueDef) -> tuple[str | None, tuple[str, ...]]:
-    return (u.name, u.column_names)
+def _unique_key(unique: UniqueDef) -> tuple[str | None, tuple[str, ...]]:
+    """Identity of a UNIQUE constraint: name plus covered columns."""
+    return (unique.name, unique.column_names)
 
 
-def _foreign_key_key(f: ForeignKeyDef) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
-    return (f.column_names, str(f.ref_table), f.ref_column_names)
+def _foreign_key_key(fk: ForeignKeyDef) -> tuple[tuple[str, ...], str, tuple[str, ...]]:
+    """
+    Identity of a foreign key: its columns and what they reference.
+
+    The constraint name is excluded so an auto-named DB constraint matches the
+    equivalent model-side one.
+    """
+    return (fk.column_names, str(fk.ref_table), fk.ref_column_names)
 
 
-def _check_key(c: CheckDef) -> tuple[str | None, str]:
-    return (c.name, c.expression)
+def _check_key(check: CheckDef) -> tuple[str | None, str]:
+    """Identity of a CHECK constraint: name plus normalized expression."""
+    return (check.name, check.expression)
 
 
-def _index_key(i: IndexDef) -> str:
-    return i.name
+def _index_key(index: IndexDef) -> str:
+    """Identity of an index: its name (indexes are addressed by name in DDL)."""
+    return index.name
 
 
 def _build_dict_by_key(
-    items: tuple[Any, ...],
-    key_fn: Any,
-) -> dict[Any, Any]:
+    items: Sequence[T],
+    key_fn: Callable[[T], Hashable],
+) -> dict[Hashable, T]:
+    """Index a sequence of definitions by the given identity function."""
     return {key_fn(x): x for x in items}
+
+
+def _diff_by_key(
+    old_items: Sequence[T],
+    new_items: Sequence[T],
+    key_fn: Callable[[T], Hashable],
+) -> tuple[list[T], list[T], list[tuple[T, T]]]:
+    """
+    Diff two sequences of definitions by identity, returning (added, removed, modified).
+
+    "Added" = only in new_items; "removed" = only in old_items; "modified" = same
+    key in both but unequal values, paired as (old, new). Shared by the column,
+    unique, foreign-key, check, and index diffs so they stay consistent.
+    See docs/requirements/01-functional.md (Plan and DDL order).
+    """
+    old_by_key = _build_dict_by_key(old_items, key_fn)
+    new_by_key = _build_dict_by_key(new_items, key_fn)
+    added = [new_by_key[k] for k in new_by_key if k not in old_by_key]
+    removed = [old_by_key[k] for k in old_by_key if k not in new_by_key]
+    modified = [
+        (old_by_key[k], new_by_key[k])
+        for k in old_by_key
+        if k in new_by_key and old_by_key[k] != new_by_key[k]
+    ]
+    return added, removed, modified
 
 
 @dataclass(slots=True)
@@ -126,73 +163,29 @@ class DiffResult:
     modified_tables: OrderedDict[QualifiedName, TableDiff] = field(default_factory=OrderedDict)
 
 
-def _diff_columns(
-    old_cols: dict[str, ColumnDef],
-    new_cols: dict[str, ColumnDef],
-) -> tuple[list[ColumnDef], list[ColumnDef], list[tuple[ColumnDef, ColumnDef]]]:
-    added = [new_cols[k] for k in new_cols if k not in old_cols]
-    removed = [old_cols[k] for k in old_cols if k not in new_cols]
-    modified = [(old_cols[k], new_cols[k]) for k in old_cols if k in new_cols and old_cols[k] != new_cols[k]]
-    return added, removed, modified
-
-
-def _diff_uniques(
-    old: TableDef,
-    new: TableDef,
-) -> tuple[list[UniqueDef], list[UniqueDef], list[tuple[UniqueDef, UniqueDef]]]:
-    old_d = _build_dict_by_key(old.unique_constraints, _unique_key)
-    new_d = _build_dict_by_key(new.unique_constraints, _unique_key)
-    added = [new_d[k] for k in new_d if k not in old_d]
-    removed = [old_d[k] for k in old_d if k not in new_d]
-    modified = [(old_d[k], new_d[k]) for k in old_d if k in new_d and old_d[k] != new_d[k]]
-    return added, removed, modified
-
-
-def _diff_fks(
-    old: TableDef,
-    new: TableDef,
-) -> tuple[list[ForeignKeyDef], list[ForeignKeyDef], list[tuple[ForeignKeyDef, ForeignKeyDef]]]:
-    old_d = _build_dict_by_key(old.foreign_keys, _foreign_key_key)
-    new_d = _build_dict_by_key(new.foreign_keys, _foreign_key_key)
-    added = [new_d[k] for k in new_d if k not in old_d]
-    removed = [old_d[k] for k in old_d if k not in new_d]
-    modified = [(old_d[k], new_d[k]) for k in old_d if k in new_d and old_d[k] != new_d[k]]
-    return added, removed, modified
-
-
-def _diff_checks(
-    old: TableDef,
-    new: TableDef,
-) -> tuple[list[CheckDef], list[CheckDef], list[tuple[CheckDef, CheckDef]]]:
-    old_d = _build_dict_by_key(old.check_constraints, _check_key)
-    new_d = _build_dict_by_key(new.check_constraints, _check_key)
-    added = [new_d[k] for k in new_d if k not in old_d]
-    removed = [old_d[k] for k in old_d if k not in new_d]
-    modified = [(old_d[k], new_d[k]) for k in old_d if k in new_d and old_d[k] != new_d[k]]
-    return added, removed, modified
-
-
-def _diff_indexes(
-    old: TableDef,
-    new: TableDef,
-) -> tuple[list[IndexDef], list[IndexDef], list[tuple[IndexDef, IndexDef]]]:
-    old_d = _build_dict_by_key(old.indexes, _index_key)
-    new_d = _build_dict_by_key(new.indexes, _index_key)
-    added = [new_d[k] for k in new_d if k not in old_d]
-    removed = [old_d[k] for k in old_d if k not in new_d]
-    modified = [(old_d[k], new_d[k]) for k in old_d if k in new_d and old_d[k] != new_d[k]]
-    return added, removed, modified
-
-
 def _build_table_diff(old_table: TableDef, new_table: TableDef) -> TableDiff:
-    """Build a TableDiff between old (DB) and new (model) table."""
-    old_cols = old_table.column_by_name()
-    new_cols = new_table.column_by_name()
-    added_cols, removed_cols, modified_cols = _diff_columns(old_cols, new_cols)
-    added_uniques, removed_uniques, modified_uniques = _diff_uniques(old_table, new_table)
-    added_fks, removed_fks, modified_fks = _diff_fks(old_table, new_table)
-    added_checks, removed_checks, modified_checks = _diff_checks(old_table, new_table)
-    added_indexes, removed_indexes, modified_indexes = _diff_indexes(old_table, new_table)
+    """
+    Build a TableDiff between old (DB) and new (model) table.
+
+    Columns, uniques, foreign keys, checks, and indexes are all diffed by their
+    identity function via :func:`_diff_by_key`.
+    See docs/requirements/01-functional.md (Schema parity scope).
+    """
+    added_cols, removed_cols, modified_cols = _diff_by_key(
+        old_table.columns, new_table.columns, _column_key
+    )
+    added_uniques, removed_uniques, modified_uniques = _diff_by_key(
+        old_table.unique_constraints, new_table.unique_constraints, _unique_key
+    )
+    added_fks, removed_fks, modified_fks = _diff_by_key(
+        old_table.foreign_keys, new_table.foreign_keys, _foreign_key_key
+    )
+    added_checks, removed_checks, modified_checks = _diff_by_key(
+        old_table.check_constraints, new_table.check_constraints, _check_key
+    )
+    added_indexes, removed_indexes, modified_indexes = _diff_by_key(
+        old_table.indexes, new_table.indexes, _index_key
+    )
     return TableDiff(
         old_table=old_table,
         new_table=new_table,

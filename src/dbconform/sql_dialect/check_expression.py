@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 
+
 def is_wrapped_in_parens(expression: str) -> bool:
     """
     Return True when the entire expression is wrapped in one balanced parenthesis pair.

@@ -121,6 +121,73 @@ if isinstance(result, ConformError):
 
 ---
 
+## DD-002: Separate Exception Trees for SQL-Source Errors
+
+**Date**: 2026-08-15
+**Status**: Accepted
+**Context**: Code review asked whether `SqlSourceError`, `SqlFileNotFoundError`, `SqlExecutionError`, and `ScratchSchemaError` should inherit from `ConformError`.
+
+### Decision
+
+They remain separate `Exception` subclasses. `ConformError` is not their base class.
+
+### Rationale
+
+`ConformError` is the *result* type of comparing and conforming a schema: it carries `target_objects`, `messages`, and an optional `plan`, and it is designed to be **returned as a value** as well as raised (DD-001). Every instance answers "which database objects failed to conform, and what would the plan have been?"
+
+The SQL-source errors answer a different question — "the Expected schema could not be built at all." They occur before any diff exists, so there is no plan and no target object to report:
+
+| Error | Raised when |
+|---|---|
+| `SqlFileNotFoundError` | A `.sql` path or directory does not exist |
+| `SqlExecutionError` | PostgreSQL rejected a statement in the scratch schema |
+| `ScratchSchemaError` | The scratch schema could not be created or used |
+| `SqlSourceError` | Public wrapper for the above (BR-SQL-006) |
+
+Forcing them under `ConformError` would mean either constructing empty `target_objects`/`messages` envelopes or widening `ConformError` to mean "anything went wrong," which erodes its value as a structured conform result. Callers already distinguish the two cases naturally: input problems are `SqlSourceError`, conform problems are `ConformError`.
+
+### Consequences
+
+- **Positive**: `ConformError` keeps a single precise meaning; `except SqlSourceError` cleanly separates "bad input" from "could not conform."
+- **Negative**: Callers who want to catch everything need two `except` clauses.
+- **Mitigation**: `compare_from_sql()` / `converge_from_sql()` document both error types in their docstrings and `Raises:` sections.
+
+### References
+
+- docs/requirements/03-raw-sql-expected.md: BR-SQL-006
+- src/dbconform/sql_conform.py, src/dbconform/sql_source/
+
+---
+
+## DD-003: `CreateFunctionStep` Is Applied Only on the SQL-Source Path
+
+**Date**: 2026-08-15
+**Status**: Accepted
+**Context**: The shared apply pipeline handles `CreateFunctionStep`, but only `compare_from_sql()` / `converge_from_sql()` ever produce one.
+
+### Decision
+
+`CreateFunctionStep` (and `CreateEnumStep`) are generated only by the raw-SQL entry path. The shared apply module (`src/dbconform/plan/apply.py`) nevertheless executes them for **both** entry paths.
+
+### Rationale
+
+Functions and ENUM types have no representation in SQLAlchemy/SQLModel models, so `ConformPlanBuilder` cannot infer them from a model diff; they are discovered by introspecting the scratch schema (BR-SQL-004). Before the apply pipeline was shared, `conform.py` had no branch for `CreateFunctionStep` — if a future model-based feature started emitting one, it would have been split on `;` like ordinary DDL and corrupted the function body, or silently skipped.
+
+Keeping the dispatch in one shared place removes that trap: `step_statements()` executes a function body as a single statement regardless of which entry path built the plan.
+
+### Consequences
+
+- **Positive**: Adding model-side function support later requires no change to apply logic.
+- **Negative**: The model path carries a branch it does not currently exercise.
+- **Mitigation**: Documented here and in the `step_statements()` docstring.
+
+### References
+
+- docs/requirements/03-raw-sql-expected.md: BR-SQL-004
+- src/dbconform/plan/apply.py: `step_statements()`
+
+---
+
 ## Template for Future Decisions
 
 ```markdown

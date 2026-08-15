@@ -8,103 +8,26 @@ Target schema, Conform flow) and docs/technical/02-architecture.md.
 
 from __future__ import annotations
 
-import json
-import sys
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from dbconform.adapters import ModelSchema
 from dbconform.compare import DatabaseSchema, SchemaDiffer
 from dbconform.errors import ConformError
-from dbconform.internal.objects import QualifiedName
 from dbconform.plan import ConformPlan, ConformPlanBuilder
-from dbconform.plan.skipped_policy import finalize_plan_drift
-from dbconform.plan.not_null_backfill import tables_needing_row_probe
-from dbconform.plan.steps import (
-    AlterTableStep,
-    ConformStep,
-    CreateIndexStep,
-    CreateTableStep,
-    DropTableStep,
-    RebuildTableStep,
-
+from dbconform.plan.apply import (
+    apply_plan,
+    apply_plan_async,
+    probe_tables_with_rows,
+    probe_tables_with_rows_async,
 )
-from dbconform.sql_dialect.sqlite_rebuild import build_rebuild_statements
-from dbconform.sql_dialect import Dialect, PostgreSQLDialect, SQLiteDialect
-
-
-def _probe_tables_with_rows_sync(
-    connection: Connection,
-    dialect: Dialect,
-    table_names: list[QualifiedName],
-) -> frozenset[QualifiedName]:
-    """Return tables that contain at least one row (for NOT NULL backfill planning)."""
-    if not table_names:
-        return frozenset()
-    found: set[QualifiedName] = set()
-    for name in table_names:
-        tbl = dialect.qualified_table(name)
-        result = connection.execute(text(f"SELECT EXISTS (SELECT 1 FROM {tbl} LIMIT 1)"))
-        if result.scalar():
-            found.add(name)
-    return frozenset(found)
-
-
-async def _probe_tables_with_rows_async(
-    connection: AsyncConnection,
-    dialect: Dialect,
-    table_names: list[QualifiedName],
-) -> frozenset[QualifiedName]:
-    """Async variant of :func:`_probe_tables_with_rows_sync`."""
-    if not table_names:
-        return frozenset()
-    found: set[QualifiedName] = set()
-    for name in table_names:
-        tbl = dialect.qualified_table(name)
-        result = await connection.execute(text(f"SELECT EXISTS (SELECT 1 FROM {tbl} LIMIT 1)"))
-        if result.scalar():
-            found.add(name)
-    return frozenset(found)
-
-
-def _emit_apply_log(
-    step_index: int,
-    description: str,
-    *,
-    emit_log: bool = True,
-    log_file: str | None = None,
-) -> None:
-    """
-    Emit a structured (JSON) log line for an applied step (02-non-functional: Observability).
-
-    No secrets or connection data are included. When emit_log is True, writes to stdout.
-    Optionally appends to log_file.
-    """
-    record = {"event": "apply_step", "step_index": step_index, "description": description}
-    line = json.dumps(record) + "\n"
-    if emit_log:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    if log_file:
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(line)
-
-
-def _step_target_for_error(step: ConformStep, index: int) -> tuple[str, str]:
-    """Return (object_type, identifier) for a step (01-functional: Error handling)."""
-    match step:
-        case DropTableStep() | RebuildTableStep():
-            return ("table", str(step.table_name))
-        case CreateTableStep() | AlterTableStep() | CreateIndexStep():
-            if hasattr(step, "table_name") and step.table_name:
-                return ("table", str(step.table_name))
-            if getattr(step, "table", None):
-                return ("table", str(step.table.name))
-    return ("step", f"step_{index}")
+from dbconform.plan.not_null_backfill import tables_needing_row_probe
+from dbconform.plan.skipped_policy import finalize_plan_drift
+from dbconform.sql_dialect import Dialect, dialect_for_engine_name
 
 
 def _ensure_sqlite_memory_shared(url: str) -> str:
@@ -119,182 +42,6 @@ def _ensure_sqlite_memory_shared(url: str) -> str:
         return url
     sep = "&" if "?" in url else "?"
     return f"{url}{sep}cache=shared"
-
-
-def _dialect_for_engine(engine: Engine) -> Dialect:
-    """Return the Dialect implementation for the engine."""
-    name = engine.dialect.name
-    match name:
-        case "sqlite":
-            return SQLiteDialect()
-        case "postgresql":
-            return PostgreSQLDialect()
-        case _:
-            raise ValueError(f"Unsupported dialect: {name}. Supported: sqlite, postgresql.")
-
-
-def _dialect_for_async_engine(engine: AsyncEngine) -> Dialect:
-    """Return the Dialect implementation for an async engine."""
-    name = engine.dialect.name
-    match name:
-        case "sqlite":
-            return SQLiteDialect()
-        case "postgresql":
-            return PostgreSQLDialect()
-        case _:
-            raise ValueError(f"Unsupported dialect: {name}. Supported: sqlite, postgresql.")
-
-
-def _apply_plan(
-    connection: Connection,
-    plan: ConformPlan,
-    *,
-    commit_per_step: bool = False,
-    emit_log: bool = True,
-    log_file: str | None = None,
-) -> ConformError | None:
-    """
-    Execute all DDL and data-operation steps in the plan.
-
-    Emits skipped_steps to logs first (drift remains for those). Then runs each step:
-    RebuildTableStep uses dialect-specific rebuild logic; others execute step.sql.
-    When the connection is already in a transaction, uses a savepoint. Otherwise
-    uses connection.begin(). When commit_per_step is False (default), runs in one
-    transaction/savepoint; on failure it is rolled back (01-functional).
-    On any failure returns ConformError with target_objects set to the step that failed.
-    """
-    executable_steps = [s for s in plan.steps if isinstance(s, RebuildTableStep) or (s.sql and s.sql.strip())]
-    if not executable_steps:
-        return None
-
-    dialect = _dialect_for_engine(connection.engine)
-
-    def run_step(i: int, step: ConformStep) -> ConformError | None:
-        try:
-            if isinstance(step, RebuildTableStep):
-                stmts = build_rebuild_statements(
-                    dialect, step.table_name, step.target_table, step.old_table
-                )
-                for stmt in stmts:
-                    connection.execute(text(stmt))
-            else:
-                assert step.sql
-                for part in (p.strip() for p in step.sql.split(";") if p.strip()):
-                    connection.execute(text(part))
-            _emit_apply_log(i, step.description, emit_log=emit_log, log_file=log_file)
-            if commit_per_step:
-                connection.commit()
-            return None
-        except Exception as e:
-            e.add_note(f"Step {i}: {step.description}")
-            target = _step_target_for_error(step, i)
-            return ConformError(target_objects=[target], messages=[str(e)])
-
-    if commit_per_step:
-        for i, step in enumerate(executable_steps):
-            err = run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    def run_all() -> ConformError | None:
-        for i, step in enumerate(executable_steps):
-            err = run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    if connection.in_transaction():
-        trans = connection.begin_nested()
-        try:
-            err = run_all()
-            if err is not None:
-                trans.rollback()
-                return err
-            trans.commit()
-        except Exception:
-            trans.rollback()
-            raise
-    else:
-        with connection.begin():
-            err = run_all()
-            if err is not None:
-                return err
-    return None
-
-
-async def _apply_plan_async(
-    connection: AsyncConnection,
-    plan: ConformPlan,
-    *,
-    commit_per_step: bool = False,
-    emit_log: bool = True,
-    log_file: str | None = None,
-) -> ConformError | None:
-    """
-    Execute all DDL and data-operation steps in the plan (async).
-
-    Same semantics as _apply_plan. Emits skipped_steps, extra_tables, then runs each step
-    (including RebuildTableStep for SQLite).
-    """
-    executable_steps = [s for s in plan.steps if isinstance(s, RebuildTableStep) or (s.sql and s.sql.strip())]
-    if not executable_steps:
-        return None
-
-    dialect = _dialect_for_async_engine(connection.engine)
-
-    async def run_step(i: int, step: ConformStep) -> ConformError | None:
-        try:
-            if isinstance(step, RebuildTableStep):
-                stmts = build_rebuild_statements(
-                    dialect, step.table_name, step.target_table, step.old_table
-                )
-                for stmt in stmts:
-                    await connection.execute(text(stmt))
-            else:
-                assert step.sql
-                for part in (p.strip() for p in step.sql.split(";") if p.strip()):
-                    await connection.execute(text(part))
-            _emit_apply_log(i, step.description, emit_log=emit_log, log_file=log_file)
-            if commit_per_step:
-                await connection.commit()
-            return None
-        except Exception as e:
-            e.add_note(f"Step {i}: {step.description}")
-            target = _step_target_for_error(step, i)
-            return ConformError(target_objects=[target], messages=[str(e)])
-
-    if commit_per_step:
-        for i, step in enumerate(executable_steps):
-            err = await run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    async def run_all() -> ConformError | None:
-        for i, step in enumerate(executable_steps):
-            err = await run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    if connection.in_transaction():
-        trans = await connection.begin_nested()
-        try:
-            err = await run_all()
-            if err is not None:
-                await trans.rollback()
-                return err
-            await trans.commit()
-        except Exception:
-            await trans.rollback()
-            raise
-    else:
-        async with connection.begin():
-            err = await run_all()
-            if err is not None:
-                return err
-    return None
 
 
 class DbConform:
@@ -334,7 +81,8 @@ class DbConform:
         return self._engine.connect()
 
     def _get_dialect(self, connection: Connection) -> Dialect:
-        return _dialect_for_engine(connection.engine)
+        """Return the dbconform Dialect matching the connection's backend."""
+        return dialect_for_engine_name(connection.engine.dialect.name)
 
     def _compare_with_connection(
         self,
@@ -367,7 +115,7 @@ class DbConform:
             differ = SchemaDiffer()
             diff = differ.diff(model_schema, db_schema)
             probe_names = tables_needing_row_probe(diff)
-            tables_with_rows = _probe_tables_with_rows_sync(connection, dialect, probe_names)
+            tables_with_rows = probe_tables_with_rows(connection, dialect, probe_names)
             builder = ConformPlanBuilder(
                 dialect,
                 allow_drop_extra_tables=allow_drop_extra_tables,
@@ -496,9 +244,10 @@ class DbConform:
             plan: ConformPlan = plan_or_error
             if not commit_per_step and not conn.in_transaction():
                 conn.commit()
-            apply_err = _apply_plan(
+            apply_err = apply_plan(
                 conn,
                 plan,
+                self._get_dialect(conn),
                 commit_per_step=commit_per_step,
                 emit_log=emit_log,
                 log_file=log_file,
@@ -510,6 +259,10 @@ class DbConform:
             if commit_per_step or self._own_connection or conn.in_transaction():
                 conn.commit()
             return plan
+        except ConformError:
+            # Raised deliberately above and already carrying target_objects and plan;
+            # the generic handler below would replace both with ("connection", "conform").
+            raise
         except Exception as e:
             e.add_note("During connection or apply/conform.")
             err = ConformError(
@@ -517,7 +270,7 @@ class DbConform:
                 messages=[str(e)],
             )
             if raise_on_error:
-                raise err
+                raise err from e
             return err
         finally:
             if self._own_connection and conn is not None:
@@ -553,7 +306,8 @@ class AsyncDbConform:
         self._own_connection = async_connection is None
 
     def _get_dialect(self, connection: AsyncConnection) -> Dialect:
-        return _dialect_for_async_engine(connection.engine)
+        """Return the dbconform Dialect matching the async connection's backend."""
+        return dialect_for_engine_name(connection.engine.dialect.name)
 
     async def _compare_with_connection(
         self,
@@ -586,7 +340,7 @@ class AsyncDbConform:
             differ = SchemaDiffer()
             diff = differ.diff(model_schema, db_schema)
             probe_names = tables_needing_row_probe(diff)
-            tables_with_rows = await _probe_tables_with_rows_async(connection, dialect, probe_names)
+            tables_with_rows = await probe_tables_with_rows_async(connection, dialect, probe_names)
             builder = ConformPlanBuilder(
                 dialect,
                 allow_drop_extra_tables=allow_drop_extra_tables,
@@ -729,9 +483,10 @@ class AsyncDbConform:
             plan = plan_or_error
             if not commit_per_step and not conn.in_transaction():
                 await conn.commit()
-            apply_err = await _apply_plan_async(
+            apply_err = await apply_plan_async(
                 conn,
                 plan,
+                self._get_dialect(conn),
                 commit_per_step=commit_per_step,
                 emit_log=emit_log,
                 log_file=log_file,
@@ -779,9 +534,10 @@ class AsyncDbConform:
                 plan = plan_or_error
                 if not commit_per_step and not conn.in_transaction():
                     await conn.commit()
-                apply_err = await _apply_plan_async(
+                apply_err = await apply_plan_async(
                     conn,
                     plan,
+                    self._get_dialect(conn),
                     commit_per_step=commit_per_step,
                     emit_log=emit_log,
                     log_file=log_file,
@@ -793,6 +549,9 @@ class AsyncDbConform:
                 if commit_per_step or self._own_connection or conn.in_transaction():
                     await conn.commit()
                 return plan
+        except ConformError:
+            # See DbConform.apply_changes: preserve the specific error, do not re-wrap.
+            raise
         except Exception as e:
             e.add_note("During connection or apply/conform.")
             err = ConformError(
@@ -800,7 +559,7 @@ class AsyncDbConform:
                 messages=[str(e)],
             )
             if raise_on_error:
-                raise err
+                raise err from e
             return err
         finally:
             await self._engine.dispose()

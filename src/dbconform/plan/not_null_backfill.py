@@ -1,8 +1,14 @@
 """
 Multi-step ADD COLUMN NOT NULL plans for non-empty tables (GitHub #12 Gap 1).
 
-Backfill sources are stateless: column ``info`` hints, ``server_default``, or opt-in
-sentinel timestamps — never product-specific peer-column heuristics.
+Adding a NOT NULL column to a table that already has rows fails unless every
+existing row gets a value, so this module decides whether a backfill is possible
+and emits the multi-statement DDL for it. Backfill sources are stateless: column
+``info`` hints, ``server_default``, or opt-in sentinel timestamps — never
+product-specific peer-column heuristics.
+
+See docs/requirements/01-functional.md (Data operations: NOT NULL backfill,
+Opt-in flags) and docs/technical/04-sqlite-vs-postgres-differences.md.
 """
 
 from __future__ import annotations
@@ -29,7 +35,12 @@ _SENTINEL_DATE = "'1900-01-01'::date"
 
 
 def tables_needing_row_probe(diff: DiffResult) -> list[QualifiedName]:
-    """Return modified tables that add at least one NOT NULL column."""
+    """
+    Return modified tables that add at least one NOT NULL column.
+
+    Only these tables need a row probe, so conform never issues an unnecessary
+    ``SELECT EXISTS`` against the target.
+    """
     names: list[QualifiedName] = []
     for name, table_diff in diff.modified_tables.items():
         if any(not col.nullable for col in table_diff.added_columns):
@@ -93,12 +104,10 @@ def backfill_is_literal_expression(expression: str) -> bool:
     """
     Return True when backfill is a constant/default literal (not a column reference).
 
-    Used for SQLite ADD COLUMN NOT NULL DEFAULT on non-empty tables.
+    Used for SQLite ADD COLUMN NOT NULL DEFAULT on non-empty tables: a bare
+    identifier is a peer-column reference, which SQLite cannot use as a DEFAULT.
     """
-    expr = expression.strip()
-    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", expr):
-        return False
-    return True
+    return not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", expression.strip())
 
 
 def build_add_not_null_column_sql(
@@ -114,7 +123,10 @@ def build_add_not_null_column_sql(
     """
     Build SQL to add a NOT NULL column, optionally multi-step when rows exist.
 
-    Returns ``(sql, skip_reason)`` — exactly one of the two is non-None.
+    Returns ``(sql, skip_reason)`` — exactly one of the two is non-None. A
+    non-None ``skip_reason`` becomes a SkippedStep, so the operator sees why the
+    column was not added.
+    See docs/requirements/01-functional.md (Data operations: NOT NULL backfill).
     """
     if not column.nullable and not table_has_rows:
         return dialect.add_column_sql(table_name, column), None

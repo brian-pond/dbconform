@@ -37,6 +37,36 @@ class QualifiedName:
 
 
 @dataclass(frozen=True, slots=True)
+class EnumDef:
+    """
+    PostgreSQL ENUM type definition.
+
+    Stores the type name and ordered list of allowed values.
+    Used for CREATE TYPE ... AS ENUM DDL generation.
+
+    Traceability: BR-SQL-004 (ENUM types support).
+    """
+
+    name: QualifiedName
+    values: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionDef:
+    """
+    PostgreSQL function definition.
+
+    Stores the function name and the full CREATE FUNCTION statement.
+    Used for function creation in DDL generation.
+
+    Traceability: BR-SQL-004 (Functions support).
+    """
+
+    name: QualifiedName
+    definition: str
+
+
+@dataclass(frozen=True, slots=True)
 class ColumnDef:
     """
     Internal schema column definition.

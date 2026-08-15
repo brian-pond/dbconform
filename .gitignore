@@ -20,6 +20,9 @@ build/
 .env
 .env.local
 
+# Ad-hoc local scripts (not part of the test suite or package)
+scratch/
+
 # SQLite (optional: remove *.db if you want to commit a sample DB)
 *.db
 

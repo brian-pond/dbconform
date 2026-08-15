@@ -4,7 +4,7 @@ Unit tests for SQLiteDialect DDL output.
 Traceability: docs/requirements/01-functional.md (Schema parity).
 """
 
-from dbconform.schema.objects import (
+from dbconform.internal import (
     ColumnDef,
     QualifiedName,
     TableDef,

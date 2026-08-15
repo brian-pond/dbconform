@@ -8,7 +8,8 @@ known (GitHub #10), or via ``impl`` when it is not. Does not compile
 dialect-specific types (e.g. ``postgresql.BYTEA``) with the target compiler—
 those are mapped by name so models remain portable across backends.
 
-See docs/technical/02-architecture.md (Types: model ingestion vs reflection).
+See docs/requirements/01-functional.md (Schema parity scope: column types) and
+docs/technical/02-architecture.md (Types: model ingestion vs reflection).
 """
 
 from __future__ import annotations
@@ -50,7 +51,9 @@ def sa_type_to_neutral_type(
     """
     Return the neutral data_type_name for a SQLAlchemy type object (model ingestion path).
 
-    See :func:`sa_column_to_neutral_type`.
+    Recursive entry point used by :func:`sa_column_to_neutral_type` and for
+    ``TypeDecorator`` unwrapping. Unknown types fall back to compiling against
+    SQLite (or ``model_type_dialect``) and normalizing the result, then to TEXT.
     """
     if isinstance(typ, TypeDecorator):
         resolved = (

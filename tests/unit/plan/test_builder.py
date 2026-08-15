@@ -9,10 +9,10 @@ control destructive steps.
 
 from collections import OrderedDict
 
+from dbconform.compare import DiffResult, TableDiff
+from dbconform.internal import CheckDef, ColumnDef, IndexDef, QualifiedName, TableDef
 from dbconform.plan.builder import ConformPlanBuilder
 from dbconform.plan.steps import AlterTableStep, ConformPlan, DropTableStep, RebuildTableStep, SkippedStep
-from dbconform.schema.diff import DiffResult, TableDiff
-from dbconform.schema.objects import CheckDef, ColumnDef, IndexDef, QualifiedName, TableDef
 from dbconform.sql_dialect.postgresql import PostgreSQLDialect
 from dbconform.sql_dialect.sqlite import SQLiteDialect
 
@@ -278,7 +278,7 @@ def test_builder_report_extra_tables_false() -> None:
 def test_builder_removed_index_drop_when_allow_drop_extra_constraints_true() -> None:
     """Modified table with removed index -> DROP INDEX when allow_drop_extra_constraints=True (default)
     (01-functional: add/remove constraints)."""
-    from dbconform.schema.diff import TableDiff
+    from dbconform.compare import TableDiff
 
     qualified = QualifiedName(None, "t")
     old_table = TableDef(
@@ -407,7 +407,7 @@ def test_builder_modified_check_drop_then_add_when_allow_drop_extra_constraints_
 
 def test_builder_removed_index_no_drop_when_allow_drop_extra_constraints_false() -> None:
     """Modified table with removed index -> no DROP step when allow_drop_extra_constraints=False."""
-    from dbconform.schema.diff import TableDiff
+    from dbconform.compare import TableDiff
 
     qualified = QualifiedName(None, "t")
     old_table = TableDef(
@@ -442,8 +442,8 @@ def test_builder_removed_index_no_drop_when_allow_drop_extra_constraints_false()
 
 def test_builder_sqlite_added_check_emits_rebuild_step() -> None:
     """SQLite: added CHECK constraint -> RebuildTableStep when allow_sqlite_table_rebuild=True."""
-    from dbconform.schema.diff import TableDiff
-    from dbconform.schema.objects import CheckDef
+    from dbconform.compare import TableDiff
+    from dbconform.internal import CheckDef
 
     qualified = QualifiedName(None, "t")
     old_table = TableDef(
@@ -480,8 +480,8 @@ def test_builder_sqlite_added_check_emits_rebuild_step() -> None:
 
 def test_builder_sqlite_added_check_skip_when_rebuild_disabled() -> None:
     """SQLite: added CHECK -> skipped_steps when allow_sqlite_table_rebuild=False."""
-    from dbconform.schema.diff import TableDiff
-    from dbconform.schema.objects import CheckDef
+    from dbconform.compare import TableDiff
+    from dbconform.internal import CheckDef
 
     qualified = QualifiedName(None, "t")
     old_table = TableDef(
@@ -520,7 +520,7 @@ def test_builder_sqlite_added_check_skip_when_rebuild_disabled() -> None:
 
 def test_builder_fk_order_parent_before_child() -> None:
     """Two added tables with FK: parent created before child (topological order)."""
-    from dbconform.schema.objects import ForeignKeyDef
+    from dbconform.internal import ForeignKeyDef
 
     parent_name = QualifiedName(None, "parent")
     child_name = QualifiedName(None, "child")

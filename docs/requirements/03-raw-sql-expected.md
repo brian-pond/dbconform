@@ -72,7 +72,7 @@ The following PostgreSQL objects are supported when present in SQL files:
 | Foreign keys | Yes | |
 | Check constraints | Yes | |
 | Indexes | Yes | Including partial, expression, GIN/GiST |
-| ENUM types | Partial | Columns using ENUMs work when the type already exists in target; automatic `CREATE TYPE` not yet implemented |
+| ENUM types | Full | Types are introspected from scratch schema and `CREATE TYPE` is emitted before `CREATE TABLE` |
 | Functions | Yes | `CREATE FUNCTION` / `CREATE OR REPLACE FUNCTION` |
 | Table/column comments | Yes | `COMMENT ON` |
 

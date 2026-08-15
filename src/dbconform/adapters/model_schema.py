@@ -305,7 +305,7 @@ def _column_is_implicit_autoincrement_pk(
     return False
 
 
-def _extract_table_def(
+def extract_table_def(
     table: Table,
     target_schema: str | None,
     *,
@@ -315,7 +315,9 @@ def _extract_table_def(
     """
     Build a TableDef from a SQLAlchemy Table.
 
-    Column types use one of two resolution strategies (mutually exclusive):
+    Public boundary shared by model ingestion (this package) and database
+    reflection (``dbconform.compare.db_schema``). Column types use one of two
+    resolution strategies (mutually exclusive):
 
     - **Reflection** (``reflection_dialect`` set): compile each column type with
       the connection dialect; caller applies ``normalize_reflected_table``.
@@ -467,7 +469,7 @@ class ModelSchema:
         instance = cls()
         for model in model_seq:
             table = _get_table_from_model(model)
-            table_def = _extract_table_def(
+            table_def = extract_table_def(
                 table,
                 target_schema,
                 model_type_dialect=model_type_dialect,

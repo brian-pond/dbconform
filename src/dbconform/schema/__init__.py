@@ -1,7 +1,14 @@
 """
-Public schema API; re-exports from dbconform.internal, dbconform.adapters, dbconform.compare.
+Deprecated re-export layer; canonical homes are dbconform.internal, .adapters, and .compare.
 
-See docs/technical/02-architecture.md (Package layout).
+Retained only for external callers who imported ``dbconform.schema.*`` before the
+packages were split. Nothing under ``src/`` imports from here, and new code must
+not: import ``CheckDef``/``ColumnDef``/``TableDef`` and friends from
+``dbconform.internal``, ``ModelSchema`` from ``dbconform.adapters``, and
+``DatabaseSchema``/``SchemaDiffer``/``DiffResult`` from ``dbconform.compare``.
+
+Scheduled for removal in the next major version (2.0). See
+docs/technical/02-architecture.md (Package layout).
 """
 
 from dbconform.adapters import ModelSchema, sa_column_to_neutral_type

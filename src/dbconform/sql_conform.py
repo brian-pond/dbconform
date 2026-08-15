@@ -9,33 +9,31 @@ See docs/requirements/03-raw-sql-expected.md (BR-SQL-001 through BR-SQL-011).
 
 from __future__ import annotations
 
-import json
-import sys
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
 
 from dbconform.compare import DatabaseSchema, SchemaDiffer
 from dbconform.errors import ConformError
-from dbconform.internal.objects import QualifiedName
+from dbconform.internal.objects import EnumDef, FunctionDef, QualifiedName, TableDef
 from dbconform.plan import ConformPlan, ConformPlanBuilder
-from dbconform.plan.skipped_policy import finalize_plan_drift
+from dbconform.plan.apply import apply_plan, probe_tables_with_rows
 from dbconform.plan.not_null_backfill import tables_needing_row_probe
-from dbconform.plan.steps import ConformStep, RebuildTableStep
-from dbconform.sql_dialect import Dialect, PostgreSQLDialect
-from dbconform.sql_dialect.sqlite_rebuild import build_rebuild_statements
-from dbconform.sql_source import load_sql_files, load_sql_dir, ScratchSchemaManager
+from dbconform.plan.skipped_policy import finalize_plan_drift
+from dbconform.plan.steps import ConformStep, CreateEnumStep, CreateFunctionStep
+from dbconform.sql_dialect import PostgreSQLDialect
+from dbconform.sql_source import ScratchSchemaManager, load_sql_dir, load_sql_files
 from dbconform.sql_source.loader import SqlFileNotFoundError
-from dbconform.sql_source.scratch_schema import SqlExecutionError, ScratchSchemaError
+from dbconform.sql_source.scratch_schema import ScratchSchemaError, SqlExecutionError
 
 
 def _remap_schema_in_database_schema(
-    db_schema: "DatabaseSchema",
+    db_schema: DatabaseSchema,
     from_schema: str,
     to_schema: str,
-) -> "DatabaseSchema":
+) -> DatabaseSchema:
     """
     Remap all schema references from one schema name to another.
 
@@ -44,39 +42,79 @@ def _remap_schema_in_database_schema(
 
     Traceability: BR-SQL-002 (scratch schema approach).
     """
-    from dbconform.internal.objects import ForeignKeyDef, TableDef
+    def remapped(name: QualifiedName) -> QualifiedName:
+        return name.with_schema(to_schema) if name.schema == from_schema else name
 
-    new_schema = DatabaseSchema()
-    for old_name, table_def in db_schema.tables.items():
-        new_table_name = old_name.with_schema(to_schema) if old_name.schema == from_schema else old_name
+    enums: dict[QualifiedName, EnumDef] = {}
+    for old_name, enum_def in db_schema.enums.items():
+        new_name = remapped(old_name)
+        enums[new_name] = replace(enum_def, name=new_name)
 
-        new_fks: list[ForeignKeyDef] = []
-        for fk in table_def.foreign_keys:
-            new_ref_table = (
-                fk.ref_table.with_schema(to_schema)
-                if fk.ref_table.schema == from_schema
-                else fk.ref_table
-            )
-            new_fks.append(ForeignKeyDef(
-                name=fk.name,
-                column_names=fk.column_names,
-                ref_table=new_ref_table,
-                ref_column_names=fk.ref_column_names,
-            ))
-
-        new_table = TableDef(
-            name=new_table_name,
-            columns=table_def.columns,
-            primary_key=table_def.primary_key,
-            unique_constraints=table_def.unique_constraints,
-            foreign_keys=tuple(new_fks),
-            check_constraints=table_def.check_constraints,
-            indexes=table_def.indexes,
-            comment=table_def.comment,
+    functions: dict[QualifiedName, FunctionDef] = {}
+    for old_name, func_def in db_schema.functions.items():
+        new_name = remapped(old_name)
+        definition = (
+            func_def.definition
+            .replace(f'"{from_schema}"', f'"{to_schema}"')
+            .replace(f"{from_schema}.", f"{to_schema}.")
         )
-        new_schema._tables[new_table_name] = new_table
+        functions[new_name] = replace(func_def, name=new_name, definition=definition)
 
-    return new_schema
+    tables: dict[QualifiedName, TableDef] = {}
+    for old_name, table_def in db_schema.tables.items():
+        new_name = remapped(old_name)
+        foreign_keys = tuple(
+            replace(fk, ref_table=remapped(fk.ref_table)) for fk in table_def.foreign_keys
+        )
+        tables[new_name] = replace(table_def, name=new_name, foreign_keys=foreign_keys)
+
+    return DatabaseSchema.from_definitions(tables=tables, enums=enums, functions=functions)
+
+
+def _build_enum_steps(
+    expected_schema: DatabaseSchema,
+    target_schema: DatabaseSchema,
+    dialect: PostgreSQLDialect,
+) -> list[ConformStep]:
+    """
+    Build CREATE TYPE steps for ENUM types missing in target.
+
+    ENUMs must be created before tables that reference them.
+
+    Traceability: BR-SQL-004 (ENUM types support).
+    """
+    steps: list[ConformStep] = []
+    for enum_name, enum_def in expected_schema.enums.items():
+        if enum_name not in target_schema.enums:
+            sql = dialect.create_enum_sql(enum_def)
+            steps.append(CreateEnumStep(
+                description=f"Create enum type {enum_name}",
+                sql=sql,
+                enum=enum_def,
+            ))
+    return steps
+
+
+def _build_function_steps(
+    expected_schema: DatabaseSchema,
+    target_schema: DatabaseSchema,
+) -> list[ConformStep]:
+    """
+    Build CREATE FUNCTION steps for functions missing in target.
+
+    Functions may reference tables, so they must be created after tables.
+
+    Traceability: BR-SQL-004 (Functions support).
+    """
+    steps: list[ConformStep] = []
+    for func_name, func_def in expected_schema.functions.items():
+        if func_name not in target_schema.functions:
+            steps.append(CreateFunctionStep(
+                description=f"Create function {func_name}",
+                sql=func_def.definition,
+                function=func_def,
+            ))
+    return steps
 
 
 class SqlSourceError(Exception):
@@ -109,132 +147,6 @@ def _validate_postgresql(engine: Engine) -> None:
     """Raise UnsupportedDialectError if engine is not PostgreSQL (BR-SQL-009)."""
     if engine.dialect.name != "postgresql":
         raise UnsupportedDialectError(engine.dialect.name)
-
-
-def _probe_tables_with_rows(
-    connection: Connection,
-    dialect: Dialect,
-    table_names: list[QualifiedName],
-) -> frozenset[QualifiedName]:
-    """Return tables that contain at least one row (for NOT NULL backfill planning)."""
-    if not table_names:
-        return frozenset()
-    found: set[QualifiedName] = set()
-    for name in table_names:
-        tbl = dialect.qualified_table(name)
-        result = connection.execute(text(f"SELECT EXISTS (SELECT 1 FROM {tbl} LIMIT 1)"))
-        if result.scalar():
-            found.add(name)
-    return frozenset(found)
-
-
-def _emit_apply_log(
-    step_index: int,
-    description: str,
-    *,
-    emit_log: bool = True,
-    log_file: str | None = None,
-) -> None:
-    """Emit structured log for an applied step (02-non-functional: Observability)."""
-    record = {"event": "apply_step", "step_index": step_index, "description": description}
-    line = json.dumps(record) + "\n"
-    if emit_log:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-    if log_file:
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(line)
-
-
-def _step_target_for_error(step: ConformStep, index: int) -> tuple[str, str]:
-    """Return (object_type, identifier) for a step."""
-    from dbconform.plan.steps import (
-        AlterTableStep,
-        CreateIndexStep,
-        CreateTableStep,
-        DropTableStep,
-    )
-
-    match step:
-        case DropTableStep() | RebuildTableStep():
-            return ("table", str(step.table_name))
-        case CreateTableStep() | AlterTableStep() | CreateIndexStep():
-            if hasattr(step, "table_name") and step.table_name:
-                return ("table", str(step.table_name))
-            if getattr(step, "table", None):
-                return ("table", str(step.table.name))
-    return ("step", f"step_{index}")
-
-
-def _apply_plan(
-    connection: Connection,
-    plan: ConformPlan,
-    dialect: Dialect,
-    *,
-    commit_per_step: bool = False,
-    emit_log: bool = True,
-    log_file: str | None = None,
-) -> ConformError | None:
-    """Execute DDL steps in the plan against the target."""
-    executable_steps = [
-        s for s in plan.steps
-        if isinstance(s, RebuildTableStep) or (s.sql and s.sql.strip())
-    ]
-    if not executable_steps:
-        return None
-
-    def run_step(i: int, step: ConformStep) -> ConformError | None:
-        try:
-            if isinstance(step, RebuildTableStep):
-                stmts = build_rebuild_statements(
-                    dialect, step.table_name, step.target_table, step.old_table
-                )
-                for stmt in stmts:
-                    connection.execute(text(stmt))
-            else:
-                assert step.sql
-                for part in (p.strip() for p in step.sql.split(";") if p.strip()):
-                    connection.execute(text(part))
-            _emit_apply_log(i, step.description, emit_log=emit_log, log_file=log_file)
-            if commit_per_step:
-                connection.commit()
-            return None
-        except Exception as e:
-            e.add_note(f"Step {i}: {step.description}")
-            target = _step_target_for_error(step, i)
-            return ConformError(target_objects=[target], messages=[str(e)])
-
-    if commit_per_step:
-        for i, step in enumerate(executable_steps):
-            err = run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    def run_all() -> ConformError | None:
-        for i, step in enumerate(executable_steps):
-            err = run_step(i, step)
-            if err is not None:
-                return err
-        return None
-
-    if connection.in_transaction():
-        trans = connection.begin_nested()
-        try:
-            err = run_all()
-            if err is not None:
-                trans.rollback()
-                return err
-            trans.commit()
-        except Exception:
-            trans.rollback()
-            raise
-    else:
-        with connection.begin():
-            err = run_all()
-            if err is not None:
-                return err
-    return None
 
 
 def compare_from_sql(
@@ -312,7 +224,7 @@ def compare_from_sql(
         diff = differ.diff(expected_schema, target_db_schema)
 
         probe_names = tables_needing_row_probe(diff)
-        tables_with_rows = _probe_tables_with_rows(connection, dialect, probe_names)
+        tables_with_rows = probe_tables_with_rows(connection, dialect, probe_names)
 
         builder = ConformPlanBuilder(
             dialect,
@@ -327,6 +239,14 @@ def compare_from_sql(
             tables_with_rows=tables_with_rows,
         )
         plan = builder.build(diff)
+
+        enum_steps = _build_enum_steps(expected_schema, target_db_schema, dialect)
+        if enum_steps:
+            plan.steps[:0] = enum_steps
+
+        func_steps = _build_function_steps(expected_schema, target_db_schema)
+        if func_steps:
+            plan.steps.extend(func_steps)
 
         drift_err = finalize_plan_drift(plan, emit_log=False)
         return drift_err or plan
@@ -422,7 +342,7 @@ def converge_from_sql(
         diff = differ.diff(expected_schema, target_db_schema)
 
         probe_names = tables_needing_row_probe(diff)
-        tables_with_rows = _probe_tables_with_rows(connection, dialect, probe_names)
+        tables_with_rows = probe_tables_with_rows(connection, dialect, probe_names)
 
         builder = ConformPlanBuilder(
             dialect,
@@ -438,6 +358,14 @@ def converge_from_sql(
         )
         plan = builder.build(diff)
 
+        enum_steps = _build_enum_steps(expected_schema, target_db_schema, dialect)
+        if enum_steps:
+            plan.steps[:0] = enum_steps
+
+        func_steps = _build_function_steps(expected_schema, target_db_schema)
+        if func_steps:
+            plan.steps.extend(func_steps)
+
         drift_err = finalize_plan_drift(
             plan,
             emit_log=emit_log,
@@ -451,7 +379,7 @@ def converge_from_sql(
         if not commit_per_step and not connection.in_transaction():
             connection.commit()
 
-        apply_err = _apply_plan(
+        apply_err = apply_plan(
             connection,
             plan,
             dialect,

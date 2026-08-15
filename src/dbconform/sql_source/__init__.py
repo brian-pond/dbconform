@@ -7,11 +7,11 @@ enabling dbconform to converge databases for projects that don't use SQLAlchemy/
 See docs/requirements/03-raw-sql-expected.md (BR-SQL-001 through BR-SQL-011).
 """
 
-from dbconform.sql_source.loader import load_sql_files, load_sql_dir
+from dbconform.sql_source.loader import load_sql_dir, load_sql_files
 from dbconform.sql_source.scratch_schema import ScratchSchemaManager
 
 __all__ = [
-    "load_sql_files",
-    "load_sql_dir",
     "ScratchSchemaManager",
+    "load_sql_dir",
+    "load_sql_files",
 ]

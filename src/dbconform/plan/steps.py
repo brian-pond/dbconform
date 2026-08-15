@@ -7,13 +7,15 @@ See docs/requirements/01-functional.md (Plan and DDL order).
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, TextIO
-import sys
 
 from dbconform.internal.objects import (
     ColumnDef,
+    EnumDef,
+    FunctionDef,
     IndexDef,
     QualifiedName,
     TableDef,
@@ -28,7 +30,8 @@ class SkippedStep:
     Record of a step that was skipped (e.g. SQLite constraint add when rebuild disabled).
 
     description: human-readable step description (e.g. "Add check constraint on X")
-    reason: why it was skipped (e.g. "SQLite does not support ADD CONSTRAINT; allow_sqlite_table_rebuild=False")
+    reason: why it was skipped (e.g. "SQLite does not support ADD CONSTRAINT;
+        allow_sqlite_table_rebuild=False")
     table_name: table affected, if applicable.
     category: drift class for policy and logging.
     severity: ``warning`` (benign drift) or ``error`` (harmful to ORM traffic).
@@ -52,6 +55,27 @@ class ConformStep:
 
     def __str__(self) -> str:
         return self.description
+
+
+@dataclass(slots=True)
+class CreateEnumStep(ConformStep):
+    """Create an ENUM type (PostgreSQL only). Traceability: BR-SQL-004."""
+
+    enum: EnumDef = field(default_factory=lambda: EnumDef(name=QualifiedName(None, ""), values=()))
+
+
+@dataclass(slots=True)
+class CreateFunctionStep(ConformStep):
+    """
+    Create a function (PostgreSQL only). Traceability: BR-SQL-004.
+
+    ``sql`` is the full ``CREATE FUNCTION`` body and must be executed as one
+    statement; see docs/technical/design-decisions.md (DD-003).
+    """
+
+    function: FunctionDef = field(
+        default_factory=lambda: FunctionDef(name=QualifiedName(None, ""), definition="")
+    )
 
 
 @dataclass(slots=True)

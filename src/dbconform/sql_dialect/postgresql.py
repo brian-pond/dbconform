@@ -8,14 +8,17 @@ and schema-qualified objects. See docs/requirements/01-functional.md (Schema par
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
-from sqlalchemy.engine import Connection
 from sqlalchemy import text
+from sqlalchemy.engine import Connection
 
 from dbconform.internal.objects import (
     CheckDef,
     ColumnDef,
+    EnumDef,
     ForeignKeyDef,
+    FunctionDef,
     IndexDef,
     QualifiedName,
     TableDef,
@@ -61,6 +64,85 @@ class PostgreSQLDialect(Dialect):
             str(name): extract_check_body_from_pg_constraintdef(str(constraintdef))
             for name, constraintdef in rows
         }
+
+    def fetch_enum_types(
+        self,
+        connection: Connection,
+        schema: str,
+    ) -> list[EnumDef]:
+        """
+        Return ENUM type definitions from the given schema.
+
+        Queries pg_type and pg_enum to get enum names and their ordered values.
+
+        Traceability: BR-SQL-004 (ENUM types support).
+        """
+        rows = connection.execute(
+            text(
+                """
+                SELECT t.typname, array_agg(e.enumlabel ORDER BY e.enumsortorder) as labels
+                FROM pg_type t
+                JOIN pg_enum e ON t.oid = e.enumtypid
+                JOIN pg_namespace n ON t.typnamespace = n.oid
+                WHERE n.nspname = :schema
+                GROUP BY t.typname
+                ORDER BY t.typname
+                """
+            ),
+            {"schema": schema},
+        ).all()
+        return [
+            EnumDef(
+                name=QualifiedName(schema=schema, name=str(typname)),
+                values=tuple(str(v) for v in labels),
+            )
+            for typname, labels in rows
+        ]
+
+    def fetch_functions(
+        self,
+        connection: Connection,
+        schema: str,
+    ) -> list[FunctionDef]:
+        """
+        Return function definitions from the given schema.
+
+        Uses pg_get_functiondef to get the full CREATE FUNCTION statement.
+
+        Traceability: BR-SQL-004 (Functions support).
+        """
+        rows = connection.execute(
+            text(
+                """
+                SELECT p.proname, pg_get_functiondef(p.oid) as definition
+                FROM pg_proc p
+                JOIN pg_namespace n ON p.pronamespace = n.oid
+                WHERE n.nspname = :schema
+                  AND p.prokind IN ('f', 'p')
+                ORDER BY p.proname
+                """
+            ),
+            {"schema": schema},
+        ).all()
+        return [
+            FunctionDef(
+                name=QualifiedName(schema=schema, name=str(proname)),
+                definition=str(definition),
+            )
+            for proname, definition in rows
+        ]
+
+    def create_enum_sql(self, enum: EnumDef) -> str:
+        """Generate CREATE TYPE ... AS ENUM statement."""
+        values = ", ".join(f"'{v}'" for v in enum.values)
+        name = self.qualified_name(enum.name)
+        return f"CREATE TYPE {name} AS ENUM ({values})"
+
+    def qualified_name(self, name: QualifiedName) -> str:
+        """Return schema-qualified, quoted identifier for any object."""
+        if name.schema:
+            return f'{self._quote(name.schema)}.{self._quote(name.name)}'
+        return self._quote(name.name)
 
     @property
     def name(self) -> str:
@@ -353,14 +435,10 @@ class PostgreSQLDialect(Dialect):
 
     def _normalize_index_def(self, index: IndexDef) -> IndexDef:
         """Normalize reflected index for stable comparison with model-side IndexDef."""
-        column_exprs = tuple(self._normalize_index_expr(e) for e in index.column_exprs)
-        where = self._normalize_index_where(index.where) if index.where else None
-        return IndexDef(
-            name=index.name,
-            column_names=index.column_names,
-            unique=index.unique,
-            column_exprs=column_exprs,
-            where=where,
+        return replace(
+            index,
+            column_exprs=tuple(self._normalize_index_expr(e) for e in index.column_exprs),
+            where=self._normalize_index_where(index.where) if index.where else None,
         )
 
     _QUOTED_STRING = r"'((?:[^']|'')*)'"
@@ -503,8 +581,8 @@ class PostgreSQLDialect(Dialect):
 
     def _normalize_check_def(self, check: CheckDef, table_def: TableDef) -> CheckDef:
         """Normalize one reflected or model-side CHECK constraint for stable comparison."""
-        return CheckDef(
-            name=check.name,
+        return replace(
+            check,
             expression=self._normalize_check_expression(check.expression, table_def),
         )
 
@@ -543,87 +621,75 @@ class PostgreSQLDialect(Dialect):
           in PostgreSQL. Model-side UniqueDef for such constraints has name=None,
           so we strip the auto-generated name here to avoid drop/add churn on recompare.
         """
-        INTEGER_LIKE = ("SERIAL", "INTEGER", "BIGSERIAL", "BIGINT", "INT8")
-
-        new_columns: list[ColumnDef] = []
-        for col in table_def.columns:
-            if (
-                col.default is not None
-                and "nextval" in col.default
-                and col.data_type_name.strip().upper() in INTEGER_LIKE
-            ):
-                type_upper = col.data_type_name.strip().upper()
-                neutral_type = (
-                    CanonicalType.BIGINT
-                    if type_upper in ("BIGSERIAL", "BIGINT", "INT8")
-                    else CanonicalType.INTEGER
-                )
-                new_columns.append(
-                    ColumnDef(
-                        name=col.name,
-                        data_type_name=neutral_type,
-                        nullable=col.nullable,
-                        default=None,
-                        comment=col.comment,
-                        autoincrement=True,
-                        backfill_column=col.backfill_column,
-                        backfill_sql=col.backfill_sql,
-                    )
-                )
-            else:
-                neutral_type = self.to_neutral_type(col.data_type_name)
-                # Non-SERIAL columns must not have autoincrement=True from reflection noise.
-                new_columns.append(
-                    ColumnDef(
-                        name=col.name,
-                        data_type_name=neutral_type,
-                        nullable=col.nullable,
-                        default=self._normalize_default_expr(col.default),
-                        comment=col.comment,
-                        autoincrement=False,
-                        backfill_column=col.backfill_column,
-                        backfill_sql=col.backfill_sql,
-                    )
-                )
-
-        # Normalize unique constraint names for implicit single-column uniques.
-        new_uniques: list[UniqueDef] = []
-        table_name = table_def.name.name
-        for u in table_def.unique_constraints:
-            name = u.name
-            if name and len(u.column_names) == 1:
-                col = u.column_names[0]
-                auto_name = f"{table_name}_{col}_key"
-                if name == auto_name:
-                    # Match model-side representation where name is None for column unique=True.
-                    name = None
-            new_uniques.append(UniqueDef(name=name, column_names=u.column_names))
-
+        new_columns = tuple(self._normalize_reflected_column(col) for col in table_def.columns)
+        new_uniques = tuple(
+            self._normalize_implicit_unique(u, table_def.name.name)
+            for u in table_def.unique_constraints
+        )
         new_indexes = tuple(self._normalize_index_def(i) for i in table_def.indexes)
 
-        normalized_table = TableDef(
-            name=table_def.name,
-            columns=tuple(new_columns),
-            primary_key=table_def.primary_key,
-            unique_constraints=tuple(new_uniques),
-            foreign_keys=table_def.foreign_keys,
-            check_constraints=table_def.check_constraints,
+        normalized_table = replace(
+            table_def,
+            columns=new_columns,
+            unique_constraints=new_uniques,
             indexes=new_indexes,
-            comment=table_def.comment,
         )
+        # CHECK normalization needs the already-normalized table (column names, schema).
         new_checks = tuple(
             self._normalize_check_def(ck, normalized_table) for ck in table_def.check_constraints
         )
-        return TableDef(
-            name=normalized_table.name,
-            columns=normalized_table.columns,
-            primary_key=normalized_table.primary_key,
-            unique_constraints=normalized_table.unique_constraints,
-            foreign_keys=normalized_table.foreign_keys,
-            check_constraints=new_checks,
-            indexes=normalized_table.indexes,
-            comment=normalized_table.comment,
+        return replace(normalized_table, check_constraints=new_checks)
+
+    _SEQUENCE_BACKED_TYPES = ("SERIAL", "INTEGER", "BIGSERIAL", "BIGINT", "INT8")
+    _BIGINT_TYPES = ("BIGSERIAL", "BIGINT", "INT8")
+
+    def _normalize_reflected_column(self, column: ColumnDef) -> ColumnDef:
+        """
+        Normalize one reflected column so it matches the model-side representation.
+
+        Sequence-backed columns (``nextval`` default on an integer type) become
+        ``default=None, autoincrement=True``; every other column has its type and
+        default normalized and ``autoincrement`` cleared, because reflection sets
+        it on non-SERIAL columns too.
+        """
+        type_upper = column.data_type_name.strip().upper()
+        is_sequence_backed = (
+            column.default is not None
+            and "nextval" in column.default
+            and type_upper in self._SEQUENCE_BACKED_TYPES
         )
+        if is_sequence_backed:
+            neutral_type = (
+                CanonicalType.BIGINT if type_upper in self._BIGINT_TYPES else CanonicalType.INTEGER
+            )
+            return replace(
+                column,
+                data_type_name=neutral_type,
+                default=None,
+                autoincrement=True,
+            )
+        return replace(
+            column,
+            data_type_name=self.to_neutral_type(column.data_type_name),
+            default=self._normalize_default_expr(column.default),
+            autoincrement=False,
+        )
+
+    def _normalize_implicit_unique(self, unique: UniqueDef, table_name: str) -> UniqueDef:
+        """
+        Drop PostgreSQL's auto-generated name from an implicit single-column UNIQUE.
+
+        A column declared ``unique=True`` yields ``<table>_<column>_key`` in the
+        database but ``name=None`` model-side; stripping the name avoids drop/add
+        churn on recompare.
+        """
+        if (
+            unique.name
+            and len(unique.column_names) == 1
+            and unique.name == f"{table_name}_{unique.column_names[0]}_key"
+        ):
+            return replace(unique, name=None)
+        return unique
 
 
 def try_connect_to_postgres(url: str, timeout: float = 5.0) -> tuple[bool, str | None]:

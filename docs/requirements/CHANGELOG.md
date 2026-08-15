@@ -4,6 +4,17 @@ All notable changes to the requirements docs are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **`ConformError` detail lost when `apply_changes()` raises:** With the default `raise_on_error=True`, the deliberate `raise` for blocking drift or a failed step was caught by the same method's broad `except Exception`, which replaced the error with a generic one — `target_objects` became `[("connection", "conform")]` and **`plan` was dropped**, so the documented `ConformError.plan` inspection was unavailable on the default path. The failure message was unaffected. `raise_on_error=False` was always correct (it returns rather than raises), which is why tests missed it. Both sync and async `apply_changes()` now re-raise `ConformError` unchanged. `compare()` and the raw-SQL path were never affected. See 01-functional (Error handling).
+- **Apply rollback on step failure:** When `apply_changes()` / `converge_from_sql()` started its own transaction (connection not already in one) and a step failed, the transaction context exited normally and **committed** the steps that had already succeeded — contradicting the documented all-or-nothing behavior. Rollback is now explicit, so a failed apply leaves the database untouched on backends with transactional DDL (PostgreSQL). The savepoint path (caller-owned transaction) was already correct. Set `commit_per_step=True` to keep the previous partial-apply behavior deliberately. See 01-functional (Transaction behavior) and docs/technical/03-transactions-and-savepoints.md.
+
+### Changed
+- **Internal consolidation (no API change):** The apply pipeline shared by the model and raw-SQL entry paths now lives in `dbconform.plan.apply` (`apply_plan`, `apply_plan_async`, `probe_tables_with_rows`, `emit_apply_log`, `step_target_for_error`); the SQLAlchemy-dialect-name → `Dialect` factory is `dbconform.sql_dialect.dialect_for_engine_name`; and table extraction is public as `dbconform.adapters.extract_table_def`. `DatabaseSchema.from_definitions()` replaces direct writes to private attributes when deriving one schema from another. `SkippedCategory` / `SkippedSeverity` are now `StrEnum`. See docs/technical/02-architecture.md (Shared boundaries between packages).
+- **`dbconform.schema` deprecated:** The re-export layer is deprecated and scheduled for removal in 2.0. Import from `dbconform.internal`, `dbconform.adapters`, and `dbconform.compare`.
+
+### Added
+- **Design decisions DD-002, DD-003:** Documented why SQL-source errors form a separate exception tree from `ConformError`, and why `CreateFunctionStep` is executed on both entry paths although only the raw-SQL path emits it. See docs/technical/design-decisions.md.
+
 ### Added
 - **Raw SQL as Expected schema source (03-raw-sql-expected.md):** New CLI options `--expected-sql` and `--expected-sql-dir` allow raw PostgreSQL DDL files to serve as the Expected schema, enabling dbconform to converge databases for non-Python projects. Uses a scratch schema approach (not scratch database) to parse DDL via PostgreSQL itself, avoiding the complexity of a custom DDL parser. Supports tables, columns, constraints, indexes, ENUM types, and functions. PostgreSQL only; CLI is the primary interface. See BR-SQL-001 through BR-SQL-011.
 

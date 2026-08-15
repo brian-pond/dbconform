@@ -4,7 +4,7 @@ Unit tests for PostgreSQLDialect DDL output.
 Traceability: docs/requirements/01-functional.md (Schema parity, Identifiers and quoting).
 """
 
-from dbconform.schema.objects import (
+from dbconform.internal import (
     CheckDef,
     ColumnDef,
     PrimaryKeyDef,

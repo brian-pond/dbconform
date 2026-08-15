@@ -24,7 +24,6 @@ from typing import Any
 from dbconform.adapters.model_schema import ModelSchema
 from dbconform.internal.objects import TableDef
 
-
 # ---------------------------------------------------------------------------
 # Internal: TableDef → dbt YAML dict
 # ---------------------------------------------------------------------------

@@ -218,7 +218,7 @@ Functional requirements in `01-functional.md` also define behavior for compare/a
 | [05-model-column-defaults.md](docs/technical/05-model-column-defaults.md) | Python defaults → SQL literals |
 | [06-regarding-sql-model-support.md](docs/technical/06-regarding-sql-model-support.md) | SQLModel scope and testing |
 | [00-libraries-packages.md](docs/technical/00-libraries-packages.md) | Dependencies, uv, commitizen |
-| [07-code-review-refactoring-plan.md](docs/technical/07-code-review-refactoring-plan.md) | Ongoing refactor notes |
+| [08-follow-up-work.md](docs/technical/08-follow-up-work.md) | Known technical debt and deferred work (FU-001…007) |
 
 ---
 

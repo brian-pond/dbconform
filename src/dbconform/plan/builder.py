@@ -3,7 +3,10 @@ Build an ordered ConformPlan from a DiffResult and dialect.
 
 Respects dependency order (create referenced tables before tables with FKs)
 and options (no drops by default; extra tables reported only).
-See docs/requirements/01-functional.md (Plan and DDL order, Destructive changes).
+
+See docs/requirements/01-functional.md (Plan and DDL order, Destructive changes,
+Opt-in flags, Skipped steps) and docs/technical/02-architecture.md
+(ConformPlanBuilder).
 """
 
 from __future__ import annotations
@@ -12,6 +15,9 @@ from collections import deque
 
 from dbconform.compare.diff import DiffResult
 from dbconform.internal.objects import QualifiedName, TableDef
+from dbconform.plan.not_null_backfill import build_add_not_null_column_sql
+from dbconform.plan.skipped_policy import make_skipped_step
+from dbconform.plan.skipped_types import SkippedCategory, SkippedSeverity, extra_column_severity
 from dbconform.plan.steps import (
     AlterTableStep,
     ConformPlan,
@@ -20,11 +26,8 @@ from dbconform.plan.steps import (
     CreateTableStep,
     DropTableStep,
     RebuildTableStep,
-
+    SkippedStep,
 )
-from dbconform.plan.not_null_backfill import build_add_not_null_column_sql
-from dbconform.plan.skipped_policy import make_skipped_step
-from dbconform.plan.skipped_types import SkippedCategory, SkippedSeverity, extra_column_severity
 from dbconform.sql_dialect.base import Dialect
 
 
@@ -34,7 +37,9 @@ def _topological_table_order(
     """
     Return table names in an order such that referenced tables come first.
 
-    If table A has FK to table B, we create B before A.
+    If table A has FK to table B, we create B before A. Falls back to the input
+    order when the FK graph contains a cycle.
+    See docs/requirements/01-functional.md (Plan and DDL order).
     """
     names = list(tables.keys())
     name_set = set(names)
@@ -100,7 +105,15 @@ class ConformPlanBuilder:
         self.tables_with_rows = tables_with_rows or frozenset()
 
     def build(self, diff: DiffResult) -> ConformPlan:
-        """Produce an ordered ConformPlan from the diff."""
+        """
+        Produce an ordered ConformPlan from the diff.
+
+        Order is drops → creates → per-table alters, each respecting FK
+        dependencies. Changes blocked by an opt-in flag become ``skipped_steps``
+        rather than silent no-ops.
+        See docs/requirements/01-functional.md (Plan and DDL order, Opt-in flags,
+        Skipped steps).
+        """
         steps: list[ConformStep] = []
         extra_tables: list[QualifiedName] = []
         skipped_steps: list[SkippedStep] = []
@@ -192,7 +205,7 @@ class ConformPlanBuilder:
                             severity=SkippedSeverity.WARNING,
                         )
                     )
-                for u in table_diff.removed_unique:
+                for _ in table_diff.removed_unique:
                     skipped_steps.append(
                         make_skipped_step(
                             description=f"Drop unique constraint on {name}",
@@ -202,7 +215,7 @@ class ConformPlanBuilder:
                             severity=SkippedSeverity.WARNING,
                         )
                     )
-                for fk in table_diff.removed_foreign_keys:
+                for _ in table_diff.removed_foreign_keys:
                     skipped_steps.append(
                         make_skipped_step(
                             description=f"Drop foreign key on {name}",
@@ -212,7 +225,7 @@ class ConformPlanBuilder:
                             severity=SkippedSeverity.WARNING,
                         )
                     )
-                for ck in table_diff.removed_checks:
+                for _ in table_diff.removed_checks:
                     skipped_steps.append(
                         make_skipped_step(
                             description=f"Drop check constraint on {name}",

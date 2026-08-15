@@ -33,11 +33,6 @@ def make_skipped_step(
     )
 
 
-def blocking_skipped_steps(skipped: list[SkippedStep]) -> list[SkippedStep]:
-    """Return skipped steps with error severity (harmful drift)."""
-    return [s for s in skipped if s.severity == SkippedSeverity.ERROR]
-
-
 def emit_plan_drift_warnings(
     plan: ConformPlan,
     *,

@@ -10,18 +10,16 @@ See docs/requirements/03-raw-sql-expected.md (BR-SQL-002, BR-SQL-003, BR-SQL-007
 
 from __future__ import annotations
 
+import contextlib
+import re
 import signal
 import uuid
-from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Self
+from typing import Self
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
-
-if TYPE_CHECKING:
-    from collections.abc import Generator
 
 
 class SqlExecutionError(Exception):
@@ -123,24 +121,22 @@ class ScratchSchemaManager:
         """Install SIGINT handler to attempt cleanup on interrupt (BR-SQL-007)."""
         def _cleanup_on_signal(signum: int, frame: object) -> None:
             self._drop_schema()
-            if self._original_handler not in (signal.SIG_IGN, signal.SIG_DFL, None):
-                # Call original handler if it was a callable
-                if callable(self._original_handler):
-                    self._original_handler(signum, frame)
+            if (
+                self._original_handler not in (signal.SIG_IGN, signal.SIG_DFL, None)
+                and callable(self._original_handler)
+            ):
+                self._original_handler(signum, frame)
             raise KeyboardInterrupt
 
-        try:
+        # signal.signal raises off the main thread; scratch cleanup still works without it.
+        with contextlib.suppress(ValueError, OSError):
             self._original_handler = signal.signal(signal.SIGINT, _cleanup_on_signal)
-        except (ValueError, OSError):
-            pass
 
     def _restore_signal_handler(self) -> None:
         """Restore original SIGINT handler."""
         if self._original_handler is not None:
-            try:
+            with contextlib.suppress(ValueError, OSError):
                 signal.signal(signal.SIGINT, self._original_handler)
-            except (ValueError, OSError):
-                pass
             self._original_handler = None
 
     def __enter__(self) -> Self:
@@ -202,27 +198,7 @@ def _extract_line_hint(error_msg: str) -> str | None:
 
     PostgreSQL errors often include "LINE N:" in the message.
     """
-    import re
-
     match = re.search(r"LINE\s+(\d+)", error_msg, re.IGNORECASE)
     if match:
         return f"line {match.group(1)}"
     return None
-
-
-@contextmanager
-def scratch_schema_context(
-    connection: Connection,
-) -> Generator[ScratchSchemaManager, None, None]:
-    """
-    Context manager for scratch schema lifecycle.
-
-    Convenience wrapper around ScratchSchemaManager.
-
-    Example:
-        with scratch_schema_context(conn) as manager:
-            manager.execute_sql_files(files)
-            # introspect manager.schema_name
-    """
-    with ScratchSchemaManager(connection) as manager:
-        yield manager

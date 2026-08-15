@@ -399,6 +399,86 @@ models:
 
 ---
 
+## Raw SQL Schema Files (PostgreSQL)
+
+Not using SQLAlchemy? If your project defines schemas in raw SQL files (common with Rust, Go, or other non-Python stacks), you can still use dbconform via the CLI.
+
+### CLI Commands
+
+```bash
+# Compare SQL files to a PostgreSQL target (dry run)
+dbconform diff \
+    --expected-sql-dir ./schema/ \
+    --target postgresql://user:pass@host/db
+
+# Or specify files explicitly (order matters for dependencies)
+dbconform diff \
+    --expected-sql 001-types.sql 002-tables.sql 003-indexes.sql \
+    --target postgresql://user:pass@host/db \
+    --output drift.sql
+
+# Apply changes (prompts for confirmation)
+dbconform converge \
+    --expected-sql-dir ./schema/ \
+    --target postgresql://user:pass@host/db
+
+# Apply without confirmation
+dbconform converge \
+    --expected-sql-dir ./schema/ \
+    --target postgresql://user:pass@host/db \
+    --apply
+
+# Preview changes without applying
+dbconform converge \
+    --expected-sql-dir ./schema/ \
+    --target postgresql://user:pass@host/db \
+    --dry-run
+```
+
+### How it works
+
+1. Creates a temporary **scratch schema** in the target database
+2. Executes your SQL files against the scratch schema
+3. Introspects both schemas and computes the diff
+4. Drops the scratch schema
+5. Applies the diff to the target (for `converge`)
+
+This approach uses PostgreSQL itself to parse your DDL — no custom SQL parser needed — so it handles every PostgreSQL construct correctly.
+
+### Supported objects
+
+| Object | Status |
+|--------|--------|
+| Tables, columns, constraints, indexes | ✅ Full |
+| CHECK, UNIQUE, FOREIGN KEY | ✅ Full |
+| Functions (`CREATE FUNCTION`) | ✅ Full |
+| ENUM types (`CREATE TYPE ... AS ENUM`) | ✅ Full |
+
+### Library API
+
+```python
+from dbconform import compare_from_sql, converge_from_sql
+from pathlib import Path
+
+# Compare
+plan = compare_from_sql(
+    sql_dir=Path("./schema/"),
+    target_url="postgresql://user:pass@host/db",
+    target_schema="public",
+)
+
+# Apply
+result = converge_from_sql(
+    sql_dir=Path("./schema/"),
+    target_url="postgresql://user:pass@host/db",
+    target_schema="public",
+)
+```
+
+> **Note:** Raw SQL support is PostgreSQL-only. The scratch schema approach relies on PostgreSQL's schema isolation.
+
+---
+
 ## Contributing
 
 Issues and pull requests are welcome. For local development:

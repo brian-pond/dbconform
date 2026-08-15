@@ -11,6 +11,8 @@ from dbconform.plan.steps import (
     AlterTableStep,
     ConformPlan,
     ConformStep,
+    CreateEnumStep,
+    CreateFunctionStep,
     CreateIndexStep,
     CreateTableStep,
     DropTableStep,
@@ -20,6 +22,8 @@ from dbconform.plan.steps import (
 
 __all__ = [
     "AlterTableStep",
+    "CreateEnumStep",
+    "CreateFunctionStep",
     "CreateIndexStep",
     "CreateTableStep",
     "DropTableStep",

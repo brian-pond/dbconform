@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
+from dataclasses import replace
 
 from dbconform.internal.objects import (
     CheckDef,
@@ -271,8 +272,8 @@ class Dialect(ABC):
 
     def _normalize_check_def(self, check: CheckDef, table_def: TableDef) -> CheckDef:
         """Normalize one CHECK constraint for stable comparison."""
-        return CheckDef(
-            name=check.name,
+        return replace(
+            check,
             expression=self._normalize_check_expression(check.expression, table_def),
         )
 
@@ -290,13 +291,4 @@ class Dialect(ABC):
         )
         if new_checks == table_def.check_constraints:
             return table_def
-        return TableDef(
-            name=table_def.name,
-            columns=table_def.columns,
-            primary_key=table_def.primary_key,
-            unique_constraints=table_def.unique_constraints,
-            foreign_keys=table_def.foreign_keys,
-            check_constraints=new_checks,
-            indexes=table_def.indexes,
-            comment=table_def.comment,
-        )
+        return replace(table_def, check_constraints=new_checks)

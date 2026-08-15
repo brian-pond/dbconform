@@ -448,11 +448,10 @@ class TestSampleSchemas:
         assert not isinstance(result, ConformError)
         assert len(result.steps) == 0, f"Unexpected drift: {[s.description for s in result.steps]}"
 
-    @pytest.mark.skip(reason="ENUM type creation not yet supported - see BR-SQL-004")
     def test_converge_sample_schemas_with_enums(
         self, empty_postgres_db: tuple[str, str], sample_schema_dir: Path
     ) -> None:
-        """Converge sample schemas with ENUMs (requires ENUM type support)."""
+        """Converge sample schemas with ENUMs and functions creates all objects."""
         url, schema = empty_postgres_db
 
         result = converge_from_sql(
@@ -463,3 +462,36 @@ class TestSampleSchemas:
         )
 
         assert not isinstance(result, ConformError)
+
+        engine = create_engine(url)
+        with engine.connect() as conn:
+            type_result = conn.execute(
+                text(
+                    "SELECT typname FROM pg_type t "
+                    "JOIN pg_namespace n ON t.typnamespace = n.oid "
+                    "WHERE n.nspname = :schema AND typname = 'po_status'"
+                ),
+                {"schema": schema},
+            )
+            assert type_result.fetchone() is not None, "ENUM type po_status not created"
+
+            for table_name in ["legal_entity", "supplier", "purchase_order"]:
+                result_check = conn.execute(
+                    text(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = :schema AND table_name = :table"
+                    ),
+                    {"schema": schema, "table": table_name},
+                )
+                assert result_check.fetchone() is not None, f"Table {table_name} not created"
+
+            func_result = conn.execute(
+                text(
+                    "SELECT proname FROM pg_proc p "
+                    "JOIN pg_namespace n ON p.pronamespace = n.oid "
+                    "WHERE n.nspname = :schema AND proname = 'get_on_hand'"
+                ),
+                {"schema": schema},
+            )
+            assert func_result.fetchone() is not None, "Function get_on_hand not created"
+        engine.dispose()

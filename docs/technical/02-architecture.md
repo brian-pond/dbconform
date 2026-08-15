@@ -13,7 +13,17 @@ dbconform is organized around four distinct functions:
 
 The following diagram and sections describe how these functions are wired together.
 
-**Package layout:** The codebase is organized as subpackages under `dbconform`: `internal` (neutral schema types and type names), `adapters` (third-party model → internal), `compare` (DB reflection and diff), `plan` (diff → ordered steps), and `sql_dialect` (steps → DDL; includes `sqlite_rebuild` for SQLite table-rebuild logic when adding constraints). The `schema` package is retained as a backward-compatibility re-export of the public API from internal, adapters, and compare.
+**Package layout:** The codebase is organized as subpackages under `dbconform`: `internal` (neutral schema types and type names), `adapters` (third-party model → internal), `compare` (DB reflection and diff), `plan` (diff → ordered steps, plus `apply` which executes a plan), and `sql_dialect` (steps → DDL; includes `sqlite_rebuild` for SQLite table-rebuild logic when adding constraints). The `schema` package is a **deprecated** backward-compatibility re-export of the public API from internal, adapters, and compare. Nothing under `src/` imports from it, tests use the canonical packages, and it is scheduled for removal in 2.0. Import from `dbconform.internal`, `dbconform.adapters`, and `dbconform.compare` instead.
+
+**Shared boundaries between packages:**
+
+| Shared symbol | Defined in | Used by | Why |
+|---|---|---|---|
+| `adapters.extract_table_def` | `adapters/model_schema.py` | adapters (model ingestion), compare (reflection) | Both sides build a `TableDef` from a SQLAlchemy `Table`; only the type-resolution strategy differs |
+| `sql_dialect.dialect_for_engine_name` | `sql_dialect/__init__.py` | conform, compare | Single place mapping a SQLAlchemy dialect name to a dbconform `Dialect` |
+| `plan.apply` | `plan/apply.py` | `conform.py` (models), `sql_conform.py` (raw SQL) | Both entry paths execute plans with identical transaction, logging, and error-mapping semantics |
+
+**Apply pipeline:** `plan/apply.py` owns plan execution for both entry paths. `executable_steps()` filters out report-only steps; `step_statements()` dispatches per step type (`RebuildTableStep` → dialect rebuild sequence, `CreateFunctionStep` → executed whole because function bodies contain semicolons, everything else → `sql` split on `;`); `apply_plan()` / `apply_plan_async()` wrap the run in a transaction or savepoint. Row probing for NOT NULL backfill (`probe_tables_with_rows`) and apply-step JSON logging (`emit_apply_log`) live here too. See [design-decisions.md](design-decisions.md) DD-003 for why `CreateFunctionStep` is handled on both paths although only the SQL-source path emits it.
 
 ## Internal schema: design goals
 

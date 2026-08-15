@@ -1,5 +1,6 @@
 """Unit tests for CHECK expression DDL helpers (GitHub #12 Gaps 2–3)."""
 
+from dbconform.internal import CheckDef, ColumnDef, QualifiedName, TableDef
 from dbconform.sql_dialect.base import Dialect
 from dbconform.sql_dialect.check_expression import (
     format_check_expression_for_ddl,
@@ -7,7 +8,6 @@ from dbconform.sql_dialect.check_expression import (
     normalize_check_expression_text,
     strip_outer_parens,
 )
-from dbconform.schema.objects import CheckDef, ColumnDef, QualifiedName, TableDef
 from dbconform.sql_dialect.postgresql import PostgreSQLDialect
 
 
