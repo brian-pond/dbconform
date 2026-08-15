@@ -56,17 +56,20 @@ def _tests_for_column(col_name: str, table: TableDef) -> list[Any]:
 
     # Single-column unique constraints (BR-DBT-003)
     for udef in table.unique_constraints:
-        if len(udef.column_names) == 1 and udef.column_names[0] == col_name:
-            if not added_unique:
-                tests.append("unique")
-                added_unique = True
+        if not added_unique and len(udef.column_names) == 1 and udef.column_names[0] == col_name:
+            tests.append("unique")
+            added_unique = True
 
     # Single-column unique indexes (BR-DBT-003, deduplicated)
     for idx in table.indexes:
-        if idx.unique and len(idx.column_names) == 1 and idx.column_names[0] == col_name:
-            if not added_unique:
-                tests.append("unique")
-                added_unique = True
+        if (
+            not added_unique
+            and idx.unique
+            and len(idx.column_names) == 1
+            and idx.column_names[0] == col_name
+        ):
+            tests.append("unique")
+            added_unique = True
 
     # Foreign key relationships (BR-DBT-003, BR-DBT-007)
     for fk in table.foreign_keys:

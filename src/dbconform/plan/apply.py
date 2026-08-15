@@ -35,6 +35,20 @@ from dbconform.sql_dialect import Dialect
 from dbconform.sql_dialect.sqlite_rebuild import build_rebuild_statements
 
 
+def raise_or_return(error: ConformError, *, raise_on_error: bool) -> ConformError:
+    """
+    Raise the error when raise_on_error, otherwise hand it back to the caller.
+
+    Apply entry points (``apply_changes``, ``converge_from_sql``) raise by default
+    — execution semantics — but return for callers that opt into inspection.
+    See docs/requirements/01-functional.md (Error handling) and
+    docs/technical/design-decisions.md (DD-001).
+    """
+    if raise_on_error:
+        raise error
+    return error
+
+
 def _row_probe_sql(dialect: Dialect, name: QualifiedName) -> str:
     """Return a statement that yields a boolean 'table has at least one row'."""
     return f"SELECT EXISTS (SELECT 1 FROM {dialect.qualified_table(name)} LIMIT 1)"
@@ -175,7 +189,8 @@ def apply_plan(
     docs/technical/03-transactions-and-savepoints.md).
 
     Returns None on success, or a ConformError whose target_objects identify the
-    step that failed.
+    step that failed and whose ``plan`` is the plan being applied
+    (01-functional: Error handling).
     """
     steps = executable_steps(plan)
     if not steps:
@@ -194,6 +209,7 @@ def apply_plan(
             return ConformError(
                 target_objects=[step_target_for_error(step, index)],
                 messages=[str(e)],
+                plan=plan,
             )
 
     def run_all() -> ConformError | None:
@@ -248,6 +264,7 @@ async def apply_plan_async(
             return ConformError(
                 target_objects=[step_target_for_error(step, index)],
                 messages=[str(e)],
+                plan=plan,
             )
 
     async def run_all() -> ConformError | None:

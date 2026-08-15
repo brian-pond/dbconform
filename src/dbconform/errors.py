@@ -23,8 +23,11 @@ class ConformError(Exception):
 
     target_objects: list of (object_type, identifier) e.g. ("table", "public.foo").
     messages: human-readable reason(s). One entry per object or a single summary.
-    plan: when failure is due to blocking skipped steps, the built ConformPlan
-        (steps, skipped_steps, extra_tables) for inspection without re-running compare.
+    plan: the built ConformPlan (steps, skipped_steps, extra_tables) for inspection
+        without re-running compare. Present whenever a plan was built — blocking
+        skipped steps and apply-time step failures, on every entry path. None only
+        when the failure preceded the plan (connection failure or compare error).
+        See docs/requirements/01-functional.md (Error handling).
     """
 
     def __init__(

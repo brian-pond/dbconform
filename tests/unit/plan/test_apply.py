@@ -22,6 +22,7 @@ from dbconform.plan.apply import (
     emit_apply_log,
     executable_steps,
     probe_tables_with_rows,
+    raise_or_return,
     step_statements,
     step_target_for_error,
 )
@@ -208,7 +209,13 @@ def test_apply_plan_with_no_executable_steps_is_a_noop() -> None:
 
 
 def test_apply_plan_returns_conform_error_naming_failed_step() -> None:
-    """A failing step yields ConformError whose target identifies that step's table."""
+    """
+    A failing step yields ConformError whose target identifies that step's table.
+
+    The plan being applied is attached, so apply-time failures are inspectable on
+    every entry path (01-functional: Error handling; docs/technical/08-follow-up-work.md
+    FU-004).
+    """
     plan = ConformPlan(
         steps=[
             AlterTableStep(
@@ -222,6 +229,21 @@ def test_apply_plan_returns_conform_error_naming_failed_step() -> None:
         err = apply_plan(conn, plan, SQLiteDialect(), emit_log=False)
     assert isinstance(err, ConformError)
     assert err.target_objects == [("table", "missing")]
+    assert err.plan is plan
+
+
+def test_raise_or_return_raises_when_requested() -> None:
+    """apply entry points raise by default (01-functional: Error handling)."""
+    err = ConformError(messages=["blocked"])
+    with pytest.raises(ConformError) as excinfo:
+        raise_or_return(err, raise_on_error=True)
+    assert excinfo.value is err
+
+
+def test_raise_or_return_returns_for_inspection() -> None:
+    """raise_on_error=False hands the same error back instead of raising."""
+    err = ConformError(messages=["blocked"])
+    assert raise_or_return(err, raise_on_error=False) is err
 
 
 def test_apply_plan_rolls_back_earlier_steps_on_failure() -> None:

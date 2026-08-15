@@ -156,3 +156,85 @@ async def test_apply_changes_raise_preserves_error_async_credentials(tmp_path) -
             emit_log=False,
         )
     _assert_error_is_specific(excinfo.value)
+
+
+def _conforming_model() -> type:
+    """Return a model matching the live table, so apply reaches the apply stage."""
+    metadata = MetaData()
+
+    class MatchingModel:
+        """Model identical to the live 'items' table."""
+
+        __table__ = Table("items", metadata, Column("id", Integer, primary_key=True))
+
+    return MatchingModel
+
+
+def test_apply_changes_wraps_unexpected_error_sync(tmp_path, monkeypatch) -> None:
+    """An unexpected apply-stage exception becomes a ConformError, not a raw exception."""
+    db_path = tmp_path / "unexpected.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    _create_live_table_without_check(engine)
+    engine.dispose()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("driver exploded")
+
+    monkeypatch.setattr("dbconform.conform.apply_plan", boom)
+
+    conform = DbConform(credentials={"url": f"sqlite:///{db_path}"})
+    with pytest.raises(ConformError) as excinfo:
+        conform.apply_changes(_conforming_model(), emit_log=False)
+    assert ("connection", "conform") in excinfo.value.target_objects
+
+
+async def test_apply_changes_wraps_unexpected_error_async_connection(tmp_path, monkeypatch) -> None:
+    """
+    Async + caller connection: unexpected exceptions are wrapped like every other path.
+
+    Regression guard: only the credentials branch used to sit inside try/except, so
+    the same failure surfaced as a raw exception here and as a ConformError there.
+    See docs/technical/08-follow-up-work.md (FU-002).
+    """
+    db_path = tmp_path / "unexpected.db"
+    sync_engine = create_engine(f"sqlite:///{db_path}")
+    _create_live_table_without_check(sync_engine)
+    sync_engine.dispose()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("driver exploded")
+
+    monkeypatch.setattr("dbconform.conform.apply_plan_async", boom)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.connect() as conn:
+        conform = AsyncDbConform(async_connection=conn)
+        with pytest.raises(ConformError) as excinfo:
+            await conform.apply_changes(_conforming_model(), emit_log=False)
+    await engine.dispose()
+    assert ("connection", "conform") in excinfo.value.target_objects
+
+
+async def test_apply_changes_unexpected_error_returned_when_not_raising(tmp_path, monkeypatch) -> None:
+    """raise_on_error=False returns the wrapped error on the async caller-connection branch."""
+    db_path = tmp_path / "unexpected.db"
+    sync_engine = create_engine(f"sqlite:///{db_path}")
+    _create_live_table_without_check(sync_engine)
+    sync_engine.dispose()
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("driver exploded")
+
+    monkeypatch.setattr("dbconform.conform.apply_plan_async", boom)
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.connect() as conn:
+        conform = AsyncDbConform(async_connection=conn)
+        result = await conform.apply_changes(
+            _conforming_model(),
+            emit_log=False,
+            raise_on_error=False,
+        )
+    await engine.dispose()
+    assert isinstance(result, ConformError)
+    assert ("connection", "conform") in result.target_objects

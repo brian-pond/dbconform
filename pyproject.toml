@@ -38,6 +38,7 @@ dev = [
     "commitizen",
     "pytest",
     "pytest-asyncio",
+    "pytest-cov",
     "ruff",
     "sqlmodel",
     "twine",
@@ -50,6 +51,18 @@ postgres = [
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 
+[tool.coverage.run]
+source = ["dbconform"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
 [tool.ruff]
 target-version = "py311"
 line-length = 110
@@ -58,6 +71,11 @@ src = ["src"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "C4", "UP", "ARG", "SIM"]
 ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+# typer declares CLI options and arguments as call expressions in parameter
+# defaults; that is the framework's documented pattern, not a mutable default.
+"src/dbconform/cli.py" = ["B008"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

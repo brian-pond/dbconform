@@ -1,14 +1,16 @@
 # Follow-Up Work
 
 **Date**: 2026-08-15
-**Status**: Open
+**Status**: All items resolved 2026-08-15
 **Context**: Recommendations arising from the code review refactor completed 2026-08-15 (deduplication, dead code, shared abstractions). The refactor itself is done and recorded in [docs/requirements/CHANGELOG.md](../requirements/CHANGELOG.md); this document tracks what was deliberately left undone, ranked by leverage.
 
-None of the items below are attempted. Each states the problem, the evidence, and the suggested action.
+Each item states the problem, the evidence, and the action taken.
 
 ---
 
 ## FU-001: Options object for the eight `allow_*` flags
+
+**Status**: Resolved 2026-08-15 (non-breaking).
 
 **Priority**: High — this is the cause of the duplication the refactor treated as a symptom.
 
@@ -16,13 +18,13 @@ None of the items below are attempted. Each states the problem, the evidence, an
 
 Nothing structurally prevents a new flag being added to `compare()` and forgotten in `apply_changes()`, or added to the sync class and forgotten in the async one. The defaults are also duplicated per signature, so they can silently diverge.
 
-**Action**: Introduce a frozen `ConformOptions` dataclass (`slots=True`) carrying the eight flags with their defaults in one place. Accept it as a single optional keyword on `compare()` / `apply_changes()`. Removes roughly 200 lines of plumbing.
-
-**Caution**: The flags are part of the public keyword API. Either keep accepting the individual keywords and build the options object internally, or treat the change as breaking and schedule it for 2.0.
+**Resolution**: `ConformOptions` (`src/dbconform/options.py`) is a frozen, slotted dataclass holding the eight flags and their defaults in one place — the only place they are now written. `compare()`, `apply_changes()`, `compare_from_sql()`, `converge_from_sql()`, and `ConformPlanBuilder` take `options=` plus `**flag_overrides`, so the individual keywords still work unchanged and no release is broken. `ConformOptions.resolve()` merges the two forms (keywords win) and raises `TypeError` naming the valid flags when a keyword is not a known option, so a misspelling fails loudly rather than being absorbed by `**kwargs`. Adding a flag now means editing one dataclass. See [01-functional](../requirements/01-functional.md) (Opt-in flags).
 
 ---
 
 ## FU-002: Async error-handling asymmetry and duplicated method bodies
+
+**Status**: Resolved 2026-08-15.
 
 **Priority**: High — a correctness gap, not only a tidiness one.
 
@@ -32,47 +34,55 @@ This was confirmed while fixing the `ConformError` re-wrapping bug: of the four 
 
 Both `AsyncDbConform.compare` and `AsyncDbConform.apply_changes` also duplicate their entire body once per branch (caller connection vs. credentials), which is what let the two drift apart.
 
-**Action**: Extract an inner coroutine that takes an `AsyncConnection` and holds the single copy of the logic; have both branches call it and share one `try`/`except`. Fixes the asymmetry and the duplication together.
+**Resolution**: `AsyncDbConform._run_with_connection()` holds the branch (caller connection vs. engine from credentials) and takes the body as a coroutine, so `compare()` and `apply_changes()` each contain one copy of their logic and one `try`/`except` covering both branches. `_apply_with_connection()` holds the apply flow. `DbConform` gained the same two seams, so the sync and async facades now differ only in `await`. Regression tests in `tests/unit/test_conform_drift.py` assert that an unexpected apply-stage exception becomes a `ConformError` on the async caller-connection branch, both raising and returning.
 
 ---
 
 ## FU-003: No coverage measurement
 
+**Status**: Resolved 2026-08-15.
+
 **Priority**: Medium — cheapest guard against recurrence.
 
 **Problem**: There is no `pytest-cov` dependency and no coverage configuration in `pyproject.toml`. The `ConformError` re-wrapping bug survived because every test asserting `ConformError.plan` after `apply_changes()` passed `raise_on_error=False` — the branch that returns rather than raises. The default path was entirely uncovered, and nothing reported that.
 
-**Action**: Add `pytest-cov` (see [.cursor/rules/libraries-packages.mdc](../../.cursor/rules/libraries-packages.mdc) before changing dependencies) and wire a coverage report into `dbconform test run`. Branch coverage matters more than line coverage here, since the gaps are in `if raise_on_error:` arms.
+**Resolution**: `pytest-cov` added to the `[dev]` extra, with `[tool.coverage.run] branch = true` in `pyproject.toml` — branch coverage matters more than line coverage here, since the gaps are in `if raise_on_error:` arms. `dbconform test run --coverage` prints a term-missing report; `--fail-under N` turns a coverage floor into a non-zero exit for CI. Coverage stays off by default so ordinary runs are unaffected. See [00-libraries-packages.md](00-libraries-packages.md).
 
 ---
 
 ## FU-004: `ConformError.plan` is inconsistent between entry paths
 
+**Status**: Resolved 2026-08-15.
+
 **Priority**: Medium.
 
 **Problem**: `sql_conform.py` sets `apply_err.plan = plan` before raising or returning an apply-time failure. `conform.py` does not — `apply_plan()` constructs the `ConformError` with no plan, and the model path never attaches one. So drift-time failures carry a plan on both paths, but apply-time failures carry one only on the raw-SQL path.
 
-**Action**: Decide whether `plan` is documented as "present whenever a plan was built" (then attach it in `conform.py` too, or inside `plan/apply.py`) or strictly "present for blocking-skip failures" (then remove the raw-SQL assignment). Update the `ConformError` docstring and 01-functional (Error handling) to match whichever is chosen.
+**Resolution**: `plan` is documented as **present whenever a plan was built**. `apply_plan()` / `apply_plan_async()` attach the plan to the `ConformError` they return, which is the one place both entry paths pass through; the manual assignment in `sql_conform.py` is gone. `plan` is `None` only when the failure preceded the plan (connection failure or an error during compare). The `ConformError` docstring and [01-functional](../requirements/01-functional.md) (Error handling) state the contract.
 
 ---
 
 ## FU-005: Sync/async structural split
 
+**Status**: Resolved 2026-08-15.
+
 **Priority**: Low urgency, high effort — the deferred root fix.
 
-**Problem**: `DbConform` and `AsyncDbConform` mirror each other. The 2026-08-15 refactor removed the duplicated apply helpers (about 180 lines) but left the two compare orchestrations parallel, because the sync/async distinction is threaded through the I/O calls inside them.
+**Problem**: `DbConform` and `AsyncDbConform` mirror each other. The 2026-08-15 refactor removed the duplicated apply helpers (about 180 lines) but left the two compare orchestrations parallel, because the sync/async distinction is threaded through the I/O calls inside them. FU-002 narrowed the mirrored surface to `_compare_with_connection` and `_apply_with_connection`, but did not remove it.
 
-**Action**: Make plan building fully I/O-free — a function taking already-fetched model and database schemas plus the row-probe results — so each facade contains only connection handling and awaits. Larger than a cleanup commit; worth doing before adding a third backend or a third entry path.
+**Resolution**: Plan building is I/O-free. `build_plan_from_schemas()` (`src/dbconform/plan/from_schemas.py`) takes already-fetched expected and actual schemas plus row-probe results and returns a `ConformPlan`; `tables_to_probe()` names the tables to probe. Both facades now contain only connection handling, reflection, probing, and awaits — they share `_ingest_from_connection()` for model ingestion and call the same plan builder. The raw-SQL path (`_build_plan_from_sql`) uses the same functions after the scratch schema is reflected. Adding a third backend or entry path does not require a third copy of diff/plan logic. See [02-architecture.md](02-architecture.md) (Shared boundaries).
 
 ---
 
 ## FU-006: Largest untouched modules
 
+**Status**: Resolved 2026-08-15 (lint debt only; the modules were not split).
+
 **Priority**: Low.
 
 `cli.py` (818 lines) and `sql_dialect/postgresql.py` (715 lines) are now the two largest modules and were out of scope for the review. `cli.py` holds nearly all remaining Ruff debt: the `B008` findings are the standard `typer.Option(...)`-in-defaults pattern (arguably a permanent per-file ignore rather than a fix), alongside genuine `I001` import-ordering issues. Two `SIM102` findings remain in `integrations/dbt/_generate.py`.
 
-**Action**: If the `typer` `B008` pattern is intentional, add a scoped `per-file-ignores` entry for `cli.py` so the real findings are not buried.
+**Resolution**: `[tool.ruff.lint.per-file-ignores]` now scopes `B008` to `src/dbconform/cli.py` — the typer pattern is intentional, and suppressing it per file keeps real findings visible. The `I001` findings in `cli.py` and both `SIM102` findings in `integrations/dbt/_generate.py` are fixed. `src/` is Ruff-clean; splitting the two large modules remains unnecessary for now.
 
 ---
 

@@ -265,6 +265,20 @@ result = conform.apply_changes(
 )
 ```
 
+To reuse one set of flags across calls, pass a `ConformOptions` object instead. Individual keywords still work and override the object:
+
+```python
+from dbconform import ConformOptions
+
+options = ConformOptions(allow_drop_extra_columns=True, allow_shrink_column=True)
+
+plan = conform.compare([Product, Cart], options=options)
+result = conform.apply_changes([Product, Cart], options=options)
+
+# Same options, but keep this run non-destructive:
+plan = conform.compare([Product, Cart], options=options, allow_drop_extra_columns=False)
+```
+
 ---
 
 ## Error Handling
@@ -297,6 +311,8 @@ if isinstance(result, ConformError):
     for step in result.plan.skipped_steps:
         log_skipped_step(step.category, step.severity, step.reason)
 ```
+
+`ConformError.plan` carries the plan that was built, whether the failure was a blocking skipped step or a step that failed while applying. It is `None` only when the failure happened before a plan existed — a connection failure, or an error during comparison itself.
 
 ### `compare()` — Always returns
 

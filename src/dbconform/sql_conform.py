@@ -13,14 +13,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from sqlalchemy import create_engine
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-from dbconform.compare import DatabaseSchema, SchemaDiffer
+from dbconform.compare import DatabaseSchema
 from dbconform.errors import ConformError
 from dbconform.internal.objects import EnumDef, FunctionDef, QualifiedName, TableDef
-from dbconform.plan import ConformPlan, ConformPlanBuilder
-from dbconform.plan.apply import apply_plan, probe_tables_with_rows
-from dbconform.plan.not_null_backfill import tables_needing_row_probe
+from dbconform.options import ConformOptions
+from dbconform.plan import ConformPlan, build_plan_from_schemas, tables_to_probe
+from dbconform.plan.apply import apply_plan, probe_tables_with_rows, raise_or_return
 from dbconform.plan.skipped_policy import finalize_plan_drift
 from dbconform.plan.steps import ConformStep, CreateEnumStep, CreateFunctionStep
 from dbconform.sql_dialect import PostgreSQLDialect
@@ -149,19 +149,79 @@ def _validate_postgresql(engine: Engine) -> None:
         raise UnsupportedDialectError(engine.dialect.name)
 
 
+def _build_plan_from_sql(
+    connection: Connection,
+    loaded_files: list[tuple[Path, str]],
+    *,
+    target_schema: str,
+    dialect: PostgreSQLDialect,
+    options: ConformOptions,
+) -> ConformPlan:
+    """
+    Execute the SQL files in a scratch schema and diff the result against the target.
+
+    Single copy of the scratch-schema pipeline shared by compare_from_sql() and
+    converge_from_sql(). ENUM creates lead the plan and function creates trail it,
+    since functions may reference tables.
+
+    Traceability: BR-SQL-002, BR-SQL-003, BR-SQL-004.
+    """
+    with ScratchSchemaManager(connection) as scratch:
+        try:
+            scratch.execute_sql_files(loaded_files)
+        except SqlExecutionError as e:
+            raise SqlSourceError(str(e)) from e
+
+        scratch_db_schema = DatabaseSchema.from_connection(connection, scratch.schema_name)
+        scratch_schema_name = scratch.schema_name
+        scratch.reset_search_path()
+
+    expected_schema = _remap_schema_in_database_schema(
+        scratch_db_schema, scratch_schema_name, target_schema
+    )
+    target_db_schema = DatabaseSchema.from_connection(connection, target_schema)
+
+    tables_with_rows = probe_tables_with_rows(
+        connection, dialect, tables_to_probe(expected_schema, target_db_schema)
+    )
+    plan = build_plan_from_schemas(
+        expected_schema,
+        target_db_schema,
+        dialect,
+        options=replace(options, allow_sqlite_table_rebuild=False),
+        tables_with_rows=tables_with_rows,
+    )
+
+    enum_steps = _build_enum_steps(expected_schema, target_db_schema, dialect)
+    if enum_steps:
+        plan.steps[:0] = enum_steps
+
+    func_steps = _build_function_steps(expected_schema, target_db_schema)
+    if func_steps:
+        plan.steps.extend(func_steps)
+
+    return plan
+
+
+def _load_sql_source(
+    sql_files: list[Path] | None,
+    sql_dir: Path | None,
+) -> list[tuple[Path, str]]:
+    """Load the SQL files named by whichever of sql_files or sql_dir was given (BR-SQL-001)."""
+    try:
+        return load_sql_dir(sql_dir) if sql_dir else load_sql_files(sql_files)  # type: ignore[arg-type]
+    except SqlFileNotFoundError as e:
+        raise SqlSourceError(str(e)) from e
+
+
 def compare_from_sql(
     *,
     sql_files: list[Path] | None = None,
     sql_dir: Path | None = None,
     target_url: str,
     target_schema: str = "public",
-    allow_drop_extra_tables: bool = False,
-    allow_drop_extra_columns: bool = False,
-    allow_drop_extra_constraints: bool = True,
-    allow_shrink_column: bool = False,
-    report_extra_tables: bool = True,
-    allow_not_null_backfill: bool = False,
-    backfill_sentinel_timestamps: bool = False,
+    options: ConformOptions | None = None,
+    **flag_overrides: bool,
 ) -> ConformPlan | ConformError:
     """
     Compare raw SQL DDL files to a PostgreSQL target database.
@@ -174,13 +234,10 @@ def compare_from_sql(
         sql_dir: Path to directory containing .sql files, sorted alphanumerically.
         target_url: PostgreSQL connection URL (e.g., "postgresql://user:pass@host/db").
         target_schema: Schema to compare against (default "public").
-        allow_drop_extra_tables: Include DROP TABLE steps for tables in DB but not in SQL files.
-        allow_drop_extra_columns: Include DROP COLUMN steps for extra columns.
-        allow_drop_extra_constraints: Include DROP CONSTRAINT/INDEX steps (default True).
-        allow_shrink_column: Allow ALTER COLUMN steps that shrink columns.
-        report_extra_tables: Report extra tables in the plan.
-        allow_not_null_backfill: Use multi-step backfill for NOT NULL columns.
-        backfill_sentinel_timestamps: Use sentinel dates for temporal backfill.
+        options: ConformOptions carrying the opt-in flags (see 01-functional: Opt-in flags).
+        **flag_overrides: Individual flags (e.g. allow_drop_extra_tables=True) that
+            override the corresponding field of options. ``allow_sqlite_table_rebuild``
+            is accepted but has no effect here; this path is PostgreSQL only (BR-SQL-009).
 
     Returns:
         ConformPlan with steps to bring target into parity with SQL files, or ConformError.
@@ -191,63 +248,24 @@ def compare_from_sql(
 
     Traceability: BR-SQL-002, BR-SQL-003, BR-SQL-009, BR-SQL-011.
     """
+    resolved = ConformOptions.resolve(options, flag_overrides)
     if (sql_files is None) == (sql_dir is None):
         raise ValueError("Provide exactly one of sql_files or sql_dir, not both or neither.")
 
     engine = create_engine(target_url)
     _validate_postgresql(engine)
     dialect = PostgreSQLDialect()
-
-    try:
-        loaded_files = load_sql_dir(sql_dir) if sql_dir else load_sql_files(sql_files)  # type: ignore[arg-type]
-    except SqlFileNotFoundError as e:
-        raise SqlSourceError(str(e)) from e
+    loaded_files = _load_sql_source(sql_files, sql_dir)
 
     connection = engine.connect()
     try:
-        with ScratchSchemaManager(connection) as scratch:
-            try:
-                scratch.execute_sql_files(loaded_files)
-            except SqlExecutionError as e:
-                raise SqlSourceError(str(e)) from e
-
-            scratch_db_schema = DatabaseSchema.from_connection(connection, scratch.schema_name)
-            scratch_schema_name = scratch.schema_name
-            scratch.reset_search_path()
-
-        expected_schema = _remap_schema_in_database_schema(
-            scratch_db_schema, scratch_schema_name, target_schema
+        plan = _build_plan_from_sql(
+            connection,
+            loaded_files,
+            target_schema=target_schema,
+            dialect=dialect,
+            options=resolved,
         )
-        target_db_schema = DatabaseSchema.from_connection(connection, target_schema)
-
-        differ = SchemaDiffer()
-        diff = differ.diff(expected_schema, target_db_schema)
-
-        probe_names = tables_needing_row_probe(diff)
-        tables_with_rows = probe_tables_with_rows(connection, dialect, probe_names)
-
-        builder = ConformPlanBuilder(
-            dialect,
-            allow_drop_extra_tables=allow_drop_extra_tables,
-            allow_drop_extra_columns=allow_drop_extra_columns,
-            allow_drop_extra_constraints=allow_drop_extra_constraints,
-            allow_shrink_column=allow_shrink_column,
-            allow_sqlite_table_rebuild=False,
-            report_extra_tables=report_extra_tables,
-            allow_not_null_backfill=allow_not_null_backfill,
-            backfill_sentinel_timestamps=backfill_sentinel_timestamps,
-            tables_with_rows=tables_with_rows,
-        )
-        plan = builder.build(diff)
-
-        enum_steps = _build_enum_steps(expected_schema, target_db_schema, dialect)
-        if enum_steps:
-            plan.steps[:0] = enum_steps
-
-        func_steps = _build_function_steps(expected_schema, target_db_schema)
-        if func_steps:
-            plan.steps.extend(func_steps)
-
         drift_err = finalize_plan_drift(plan, emit_log=False)
         return drift_err or plan
 
@@ -264,17 +282,12 @@ def converge_from_sql(
     sql_dir: Path | None = None,
     target_url: str,
     target_schema: str = "public",
-    allow_drop_extra_tables: bool = False,
-    allow_drop_extra_columns: bool = False,
-    allow_drop_extra_constraints: bool = True,
-    allow_shrink_column: bool = False,
-    report_extra_tables: bool = True,
-    allow_not_null_backfill: bool = False,
-    backfill_sentinel_timestamps: bool = False,
+    options: ConformOptions | None = None,
     commit_per_step: bool = False,
     emit_log: bool = True,
     log_file: str | None = None,
     raise_on_error: bool = True,
+    **flag_overrides: bool,
 ) -> ConformPlan | ConformError:
     """
     Compare raw SQL DDL files to a PostgreSQL target and apply the diff.
@@ -287,17 +300,13 @@ def converge_from_sql(
         sql_dir: Path to directory containing .sql files, sorted alphanumerically.
         target_url: PostgreSQL connection URL.
         target_schema: Schema to compare against (default "public").
-        allow_drop_extra_tables: Include DROP TABLE steps.
-        allow_drop_extra_columns: Include DROP COLUMN steps.
-        allow_drop_extra_constraints: Include DROP CONSTRAINT/INDEX steps (default True).
-        allow_shrink_column: Allow ALTER COLUMN steps that shrink columns.
-        report_extra_tables: Report extra tables in the plan.
-        allow_not_null_backfill: Use multi-step backfill for NOT NULL columns.
-        backfill_sentinel_timestamps: Use sentinel dates for temporal backfill.
+        options: ConformOptions carrying the opt-in flags (see 01-functional: Opt-in flags).
         commit_per_step: Commit after each DDL step (default: single transaction).
         emit_log: Emit JSON log lines to stdout (default True).
         log_file: Optional file path to append logs.
         raise_on_error: Raise ConformError on failure (default True).
+        **flag_overrides: Individual flags (e.g. allow_drop_extra_tables=True) that
+            override the corresponding field of options.
 
     Returns:
         ConformPlan that was applied, or ConformError on failure.
@@ -309,62 +318,24 @@ def converge_from_sql(
 
     Traceability: BR-SQL-002, BR-SQL-003, BR-SQL-009, BR-SQL-010, BR-SQL-011.
     """
+    resolved = ConformOptions.resolve(options, flag_overrides)
     if (sql_files is None) == (sql_dir is None):
         raise ValueError("Provide exactly one of sql_files or sql_dir, not both or neither.")
 
     engine = create_engine(target_url)
     _validate_postgresql(engine)
     dialect = PostgreSQLDialect()
-
-    try:
-        loaded_files = load_sql_dir(sql_dir) if sql_dir else load_sql_files(sql_files)  # type: ignore[arg-type]
-    except SqlFileNotFoundError as e:
-        raise SqlSourceError(str(e)) from e
+    loaded_files = _load_sql_source(sql_files, sql_dir)
 
     connection = engine.connect()
     try:
-        with ScratchSchemaManager(connection) as scratch:
-            try:
-                scratch.execute_sql_files(loaded_files)
-            except SqlExecutionError as e:
-                raise SqlSourceError(str(e)) from e
-
-            scratch_db_schema = DatabaseSchema.from_connection(connection, scratch.schema_name)
-            scratch_schema_name = scratch.schema_name
-            scratch.reset_search_path()
-
-        expected_schema = _remap_schema_in_database_schema(
-            scratch_db_schema, scratch_schema_name, target_schema
+        plan = _build_plan_from_sql(
+            connection,
+            loaded_files,
+            target_schema=target_schema,
+            dialect=dialect,
+            options=resolved,
         )
-        target_db_schema = DatabaseSchema.from_connection(connection, target_schema)
-
-        differ = SchemaDiffer()
-        diff = differ.diff(expected_schema, target_db_schema)
-
-        probe_names = tables_needing_row_probe(diff)
-        tables_with_rows = probe_tables_with_rows(connection, dialect, probe_names)
-
-        builder = ConformPlanBuilder(
-            dialect,
-            allow_drop_extra_tables=allow_drop_extra_tables,
-            allow_drop_extra_columns=allow_drop_extra_columns,
-            allow_drop_extra_constraints=allow_drop_extra_constraints,
-            allow_shrink_column=allow_shrink_column,
-            allow_sqlite_table_rebuild=False,
-            report_extra_tables=report_extra_tables,
-            allow_not_null_backfill=allow_not_null_backfill,
-            backfill_sentinel_timestamps=backfill_sentinel_timestamps,
-            tables_with_rows=tables_with_rows,
-        )
-        plan = builder.build(diff)
-
-        enum_steps = _build_enum_steps(expected_schema, target_db_schema, dialect)
-        if enum_steps:
-            plan.steps[:0] = enum_steps
-
-        func_steps = _build_function_steps(expected_schema, target_db_schema)
-        if func_steps:
-            plan.steps.extend(func_steps)
 
         drift_err = finalize_plan_drift(
             plan,
@@ -372,9 +343,7 @@ def converge_from_sql(
             log_file=log_file,
         )
         if drift_err is not None:
-            if raise_on_error:
-                raise drift_err
-            return drift_err
+            return raise_or_return(drift_err, raise_on_error=raise_on_error)
 
         if not commit_per_step and not connection.in_transaction():
             connection.commit()
@@ -388,10 +357,7 @@ def converge_from_sql(
             log_file=log_file,
         )
         if apply_err is not None:
-            apply_err.plan = plan
-            if raise_on_error:
-                raise apply_err
-            return apply_err
+            return raise_or_return(apply_err, raise_on_error=raise_on_error)
 
         connection.commit()
         return plan

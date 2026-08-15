@@ -30,7 +30,7 @@ Single place for dbconform library and package choices: rationale, alternatives,
 - **`[postgres]`** (pyproject.toml): Used only for running integration tests against PostgreSQL.
   - **psycopg** ([binary] extra, >=3): PostgreSQL driver for SQLAlchemy (`postgresql+psycopg://`). Chosen over psycopg2 for modern API and maintenance. See [01-test-database.md](01-test-database.md).
 
-- **`[dev]`** (pyproject.toml): Development and test tooling. **typer** (>=0.9): CLI framework for the `dbconform` script (e.g. `dbconform test run`, `dbconform test postgres up`). **commitizen** (`cz`): semver bumps via the root `Makefile` `release` target (`uv run cz`). **build**: PEP 517 builds (`python -m build`). **twine**: upload wheels/sdists to an index. See [01-functional](../requirements/01-functional.md) (CLI scope) and [01-test-database.md](01-test-database.md).
+- **`[dev]`** (pyproject.toml): Development and test tooling. **typer** (>=0.9): CLI framework for the `dbconform` script (e.g. `dbconform test run`, `dbconform test postgres up`). **commitizen** (`cz`): semver bumps via the root `Makefile` `release` target (`uv run cz`). **build**: PEP 517 builds (`python -m build`). **twine**: upload wheels/sdists to an index. **pytest-cov**: coverage for `dbconform test run --coverage`; configured for **branch** coverage in `[tool.coverage.run]` because the gaps worth catching are untaken branches (e.g. `if raise_on_error:` arms), not unreached lines. Chosen over invoking `coverage run -m pytest` so the test CLI stays the single entry point. See [01-functional](../requirements/01-functional.md) (CLI scope), [01-test-database.md](01-test-database.md), and [08-follow-up-work.md](08-follow-up-work.md) (FU-003).
 
 ## Version policy (Phase 1)
 

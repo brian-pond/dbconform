@@ -15,6 +15,7 @@ except PackageNotFoundError:
 
 from dbconform.conform import AsyncDbConform, DbConform
 from dbconform.errors import ConformError
+from dbconform.options import ConformOptions
 from dbconform.plan import ConformPlan, RebuildTableStep, SkippedCategory, SkippedSeverity, SkippedStep
 from dbconform.sql_conform import (
     SqlSourceError,
@@ -27,6 +28,7 @@ __all__ = [
     "AsyncDbConform",
     "DbConform",
     "ConformError",
+    "ConformOptions",
     "ConformPlan",
     "RebuildTableStep",
     "SkippedStep",

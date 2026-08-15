@@ -27,6 +27,7 @@ Before writing ANY code, the AI must:
 7. Technical documentation exists in `docs/technical` folder.
 
 ### Help Manage AI Context Size
+- Agent docs are split under **`agents/`** — start at [agents/INDEX.md](../../agents/INDEX.md) (root [AGENTS.md](../../AGENTS.md) is a thin router). Open only the leaf doc(s) your task needs.
 - To reduce tokens and context size, suggest splitting a doc only when it is long or mixes multiple concerns; prefer linking from the requirements index over duplicating content.
 
 ## Code Generation Process

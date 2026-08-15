@@ -6,6 +6,7 @@ and docs/technical/02-architecture.md.
 """
 
 from dbconform.plan.builder import ConformPlanBuilder
+from dbconform.plan.from_schemas import build_plan_from_schemas, tables_to_probe
 from dbconform.plan.skipped_types import SkippedCategory, SkippedSeverity
 from dbconform.plan.steps import (
     AlterTableStep,
@@ -34,4 +35,6 @@ __all__ = [
     "ConformPlan",
     "ConformPlanBuilder",
     "ConformStep",
+    "build_plan_from_schemas",
+    "tables_to_probe",
 ]

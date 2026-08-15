@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import sys
 import time
-from importlib.metadata import PackageNotFoundError, version as pkg_version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
 from pathlib import Path
 
 try:
@@ -25,7 +26,6 @@ except ImportError:
 
 
 from dbconform.sql_dialect.postgresql import try_connect_to_postgres
-
 
 # Container constants (match tests/docker-compose.yml image)
 POSTGRES_IMAGE = "postgres:16-alpine"
@@ -373,14 +373,55 @@ def postgres_status() -> None:
     typer.echo("Postgres is running and accepting connections.")
 
 
+def _coverage_args(fail_under: int | None) -> list[str]:
+    """
+    Return pytest-cov arguments, or exit 1 when pytest-cov is not installed.
+
+    Branch coverage is on because the gaps this guards against are untaken
+    branches (e.g. the `if raise_on_error:` arms), not unreached lines.
+    See docs/technical/08-follow-up-work.md (FU-003).
+    """
+    try:
+        import pytest_cov  # noqa: F401
+    except ImportError:
+        typer.echo(
+            "Coverage requires pytest-cov. Install with: pip install -e '.[dev]'",
+            err=True,
+        )
+        raise typer.Exit(1)  # noqa: B904
+    args = ["--cov=dbconform", "--cov-branch", "--cov-report=term-missing"]
+    if fail_under is not None:
+        args.append(f"--cov-fail-under={fail_under}")
+    return args
+
+
 @test_app.command("run")
-def run_test_suite() -> None:
+def run_test_suite(
+    coverage: bool = typer.Option(
+        False,
+        "--coverage",
+        "-c",
+        help="Measure branch coverage of dbconform and print a term-missing report.",
+    ),
+    fail_under: int | None = typer.Option(
+        None,
+        "--fail-under",
+        help="With --coverage, exit non-zero when total coverage is below this percentage.",
+    ),
+) -> None:
     """
     Run the test suite (pytest). Exit 0 if all pass; 1 on test failure.
 
     With [postgres] extra and container runtime: auto-starts Postgres, runs tests,
     stops container. Otherwise: runs SQLite tests only.
+
+    Pass --coverage for a branch-coverage report (requires the [dev] extra).
     """
+    if fail_under is not None and not coverage:
+        typer.echo("--fail-under requires --coverage.", err=True)
+        raise typer.Exit(1)
+    pytest_args = _coverage_args(fail_under) if coverage else []
+
     pytest_env = dict(os.environ)
     container_cmd = _get_container_runtime_path_or_none()
     use_postgres = False
@@ -402,7 +443,7 @@ def run_test_suite() -> None:
     try:
         import pytest as pytest_module
 
-        exit_code = pytest_module.main([str(tests_dir), "-v", "-rs"])
+        exit_code = pytest_module.main([str(tests_dir), "-v", "-rs", *pytest_args])
     finally:
         if use_postgres and container_cmd:
             _teardown_postgres_container(container_cmd)
@@ -581,12 +622,12 @@ def diff_command(
 
     Traceability: docs/requirements/03-raw-sql-expected.md (BR-SQL-001, BR-SQL-010).
     """
+    from dbconform.errors import ConformError
     from dbconform.sql_conform import (
         SqlSourceError,
         UnsupportedDialectError,
         compare_from_sql,
     )
-    from dbconform.errors import ConformError
 
     if (expected_sql is None) == (expected_sql_dir is None):
         typer.echo(
@@ -720,13 +761,13 @@ def converge_command(
 
     Traceability: docs/requirements/03-raw-sql-expected.md (BR-SQL-001, BR-SQL-010).
     """
+    from dbconform.errors import ConformError
     from dbconform.sql_conform import (
         SqlSourceError,
         UnsupportedDialectError,
         compare_from_sql,
         converge_from_sql,
     )
-    from dbconform.errors import ConformError
 
     if (expected_sql is None) == (expected_sql_dir is None):
         typer.echo(

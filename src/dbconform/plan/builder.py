@@ -15,6 +15,7 @@ from collections import deque
 
 from dbconform.compare.diff import DiffResult
 from dbconform.internal.objects import QualifiedName, TableDef
+from dbconform.options import ConformOptions
 from dbconform.plan.not_null_backfill import build_add_not_null_column_sql
 from dbconform.plan.skipped_policy import make_skipped_step
 from dbconform.plan.skipped_types import SkippedCategory, SkippedSeverity, extra_column_severity
@@ -83,25 +84,18 @@ class ConformPlanBuilder:
         self,
         dialect: Dialect,
         *,
-        allow_drop_extra_tables: bool = False,
-        allow_drop_extra_columns: bool = False,
-        allow_drop_extra_constraints: bool = True,
-        allow_shrink_column: bool = False,
-        allow_sqlite_table_rebuild: bool = True,
-        report_extra_tables: bool = True,
-        allow_not_null_backfill: bool = False,
-        backfill_sentinel_timestamps: bool = False,
+        options: ConformOptions | None = None,
         tables_with_rows: frozenset[QualifiedName] | None = None,
+        **flag_overrides: bool,
     ) -> None:
+        """
+        Build with a :class:`ConformOptions` object, individual flags, or both.
+
+        Individual flags override the corresponding field of ``options``.
+        See docs/requirements/01-functional.md (Opt-in flags).
+        """
         self.dialect = dialect
-        self.allow_drop_extra_tables = allow_drop_extra_tables
-        self.allow_drop_extra_columns = allow_drop_extra_columns
-        self.allow_drop_extra_constraints = allow_drop_extra_constraints
-        self.allow_shrink_column = allow_shrink_column
-        self.allow_sqlite_table_rebuild = allow_sqlite_table_rebuild
-        self.report_extra_tables = report_extra_tables
-        self.allow_not_null_backfill = allow_not_null_backfill
-        self.backfill_sentinel_timestamps = backfill_sentinel_timestamps
+        self.options = ConformOptions.resolve(options, flag_overrides)
         self.tables_with_rows = tables_with_rows or frozenset()
 
     def build(self, diff: DiffResult) -> ConformPlan:
@@ -118,11 +112,11 @@ class ConformPlanBuilder:
         extra_tables: list[QualifiedName] = []
         skipped_steps: list[SkippedStep] = []
 
-        if self.report_extra_tables:
+        if self.options.report_extra_tables:
             extra_tables = list(diff.removed_tables.keys())
 
         # Drop tables first (dependents before refs): reverse of create order.
-        if self.allow_drop_extra_tables and diff.removed_tables:
+        if self.options.allow_drop_extra_tables and diff.removed_tables:
             drop_order = list(reversed(_topological_table_order(diff.removed_tables)))
             for name in drop_order:
                 if name not in diff.removed_tables:
@@ -168,7 +162,7 @@ class ConformPlanBuilder:
         for name, table_diff in diff.modified_tables.items():
             needs_rebuild = (
                 self.dialect.name == "sqlite"
-                and self.allow_sqlite_table_rebuild
+                and self.options.allow_sqlite_table_rebuild
                 and (
                     table_diff.added_checks
                     or table_diff.added_unique
@@ -194,7 +188,7 @@ class ConformPlanBuilder:
                 ck.name for ck in table_diff.removed_checks if ck.name is not None
             }
 
-            if not self.allow_drop_extra_constraints:
+            if not self.options.allow_drop_extra_constraints:
                 for idx in table_diff.removed_indexes:
                     skipped_steps.append(
                         make_skipped_step(
@@ -235,7 +229,7 @@ class ConformPlanBuilder:
                             severity=SkippedSeverity.WARNING,
                         )
                     )
-            if self.allow_drop_extra_constraints:
+            if self.options.allow_drop_extra_constraints:
                 for idx in table_diff.removed_indexes:
                     sql = self.dialect.drop_index_sql(idx.name, name)
                     steps.append(
@@ -276,7 +270,7 @@ class ConformPlanBuilder:
                                 table_name=name,
                             )
                         )
-            if self.allow_drop_extra_columns:
+            if self.options.allow_drop_extra_columns:
                 for col in table_diff.removed_columns:
                     drop_sql = self.dialect.drop_column_sql(name, col.name)
                     if drop_sql:
@@ -306,8 +300,8 @@ class ConformPlanBuilder:
                     col,
                     table_diff.new_table,
                     table_has_rows=table_has_rows,
-                    allow_not_null_backfill=self.allow_not_null_backfill,
-                    backfill_sentinel_timestamps=self.backfill_sentinel_timestamps,
+                    allow_not_null_backfill=self.options.allow_not_null_backfill,
+                    backfill_sentinel_timestamps=self.options.backfill_sentinel_timestamps,
                 )
                 if skip_reason is not None:
                     skipped_steps.append(
@@ -332,7 +326,10 @@ class ConformPlanBuilder:
             for old_col, new_col in table_diff.modified_columns:
                 alter_sql = self.dialect.alter_column_sql(name, old_col, new_col)
                 if alter_sql:
-                    if self.dialect.would_shrink(old_col, new_col) and not self.allow_shrink_column:
+                    if (
+                        self.dialect.would_shrink(old_col, new_col)
+                        and not self.options.allow_shrink_column
+                    ):
                         skipped_steps.append(
                             make_skipped_step(
                                 description=f"Alter column {new_col.name} on {name}",
@@ -396,7 +393,7 @@ class ConformPlanBuilder:
                 if (
                     ck.name is not None
                     and ck.name in removed_check_names
-                    and not self.allow_drop_extra_constraints
+                    and not self.options.allow_drop_extra_constraints
                 ):
                     skipped_steps.append(
                         make_skipped_step(
