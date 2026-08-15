@@ -523,6 +523,292 @@ def dbt_generate(
         typer.echo(result, nl=False)
 
 
+# --- diff command (raw SQL source) ---
+
+
+@app.command("diff")
+def diff_command(
+    target: str = typer.Option(
+        ...,
+        "--target",
+        "-t",
+        help="PostgreSQL connection URL (e.g., postgresql://user:pass@host/db).",
+    ),
+    expected_sql: list[Path] | None = typer.Option(
+        None,
+        "--expected-sql",
+        help="One or more .sql files in explicit order (mutually exclusive with --expected-sql-dir).",
+    ),
+    expected_sql_dir: Path | None = typer.Option(
+        None,
+        "--expected-sql-dir",
+        help="Directory containing .sql files, sorted alphanumerically.",
+    ),
+    target_schema: str = typer.Option(
+        "public",
+        "--schema",
+        "-s",
+        help="Target schema to compare against (default: public).",
+    ),
+    allow_drop_extra_tables: bool = typer.Option(
+        False,
+        "--allow-drop-extra-tables",
+        help="Include DROP TABLE steps for tables in DB but not in SQL files.",
+    ),
+    allow_drop_extra_columns: bool = typer.Option(
+        False,
+        "--allow-drop-extra-columns",
+        help="Include DROP COLUMN steps for extra columns.",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Write DDL to file instead of stdout.",
+    ),
+) -> None:
+    """
+    Compare raw SQL DDL files to a PostgreSQL target and show the diff.
+
+    Uses a scratch schema to parse the DDL files, then compares to the target schema.
+    Outputs the DDL steps needed to bring the target into parity.
+
+    Examples:
+
+        dbconform diff --expected-sql 001-tables.sql 002-indexes.sql --target postgresql://localhost/mydb
+
+        dbconform diff --expected-sql-dir ./schema/ --target postgresql://localhost/mydb --output diff.sql
+
+    Traceability: docs/requirements/03-raw-sql-expected.md (BR-SQL-001, BR-SQL-010).
+    """
+    from dbconform.sql_conform import (
+        SqlSourceError,
+        UnsupportedDialectError,
+        compare_from_sql,
+    )
+    from dbconform.errors import ConformError
+
+    if (expected_sql is None) == (expected_sql_dir is None):
+        typer.echo(
+            "Provide exactly one of --expected-sql or --expected-sql-dir.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    try:
+        result = compare_from_sql(
+            sql_files=expected_sql,
+            sql_dir=expected_sql_dir,
+            target_url=target,
+            target_schema=target_schema,
+            allow_drop_extra_tables=allow_drop_extra_tables,
+            allow_drop_extra_columns=allow_drop_extra_columns,
+        )
+    except SqlSourceError as e:
+        typer.echo(f"SQL source error: {e}", err=True)
+        raise typer.Exit(1)  # noqa: B904
+    except UnsupportedDialectError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1)  # noqa: B904
+
+    if isinstance(result, ConformError):
+        typer.echo(f"Comparison error: {result}", err=True)
+        raise typer.Exit(1)
+
+    plan = result
+    if not plan.steps and not plan.extra_tables and not plan.skipped_steps:
+        typer.echo("No differences found. Target schema matches SQL files.")
+        return
+
+    ddl_lines: list[str] = []
+    if plan.steps:
+        ddl_lines.append("-- DDL to apply:")
+        for step in plan.steps:
+            if step.sql:
+                ddl_lines.append(f"-- {step.description}")
+                ddl_lines.append(step.sql)
+                ddl_lines.append("")
+
+    if plan.extra_tables:
+        ddl_lines.append("-- Extra tables (in DB but not in SQL files):")
+        for table in plan.extra_tables:
+            ddl_lines.append(f"--   {table}")
+        ddl_lines.append("")
+
+    if plan.skipped_steps:
+        ddl_lines.append("-- Skipped steps (blocked by safety flags):")
+        for skip in plan.skipped_steps:
+            ddl_lines.append(f"--   [{skip.severity.value}] {skip.category.value}: {skip.description}")
+        ddl_lines.append("")
+
+    ddl_output = "\n".join(ddl_lines)
+
+    if output:
+        output.write_text(ddl_output, encoding="utf-8")
+        typer.echo(f"DDL written to {output}")
+    else:
+        typer.echo(ddl_output)
+
+
+@app.command("converge")
+def converge_command(
+    target: str = typer.Option(
+        ...,
+        "--target",
+        "-t",
+        help="PostgreSQL connection URL (e.g., postgresql://user:pass@host/db).",
+    ),
+    expected_sql: list[Path] | None = typer.Option(
+        None,
+        "--expected-sql",
+        help="One or more .sql files in explicit order (mutually exclusive with --expected-sql-dir).",
+    ),
+    expected_sql_dir: Path | None = typer.Option(
+        None,
+        "--expected-sql-dir",
+        help="Directory containing .sql files, sorted alphanumerically.",
+    ),
+    target_schema: str = typer.Option(
+        "public",
+        "--schema",
+        "-s",
+        help="Target schema to compare against (default: public).",
+    ),
+    allow_drop_extra_tables: bool = typer.Option(
+        False,
+        "--allow-drop-extra-tables",
+        help="Include DROP TABLE steps for tables in DB but not in SQL files.",
+    ),
+    allow_drop_extra_columns: bool = typer.Option(
+        False,
+        "--allow-drop-extra-columns",
+        help="Include DROP COLUMN steps for extra columns.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        "-n",
+        help="Show what would be done without applying changes.",
+    ),
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Skip confirmation prompt and apply changes.",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append JSON log lines to this file.",
+    ),
+) -> None:
+    """
+    Compare raw SQL DDL files to a PostgreSQL target and apply the diff.
+
+    Uses a scratch schema to parse the DDL files, compares to the target schema,
+    then applies the DDL to bring the target into parity.
+
+    By default, prompts for confirmation before applying. Use --apply to skip.
+    Use --dry-run to see what would be done without applying.
+
+    Examples:
+
+        dbconform converge --expected-sql-dir ./schema/ --target postgresql://localhost/mydb
+
+        dbconform converge --expected-sql-dir ./schema/ --target postgresql://localhost/mydb --apply
+
+        dbconform converge --expected-sql-dir ./schema/ --target postgresql://localhost/mydb --dry-run
+
+    Traceability: docs/requirements/03-raw-sql-expected.md (BR-SQL-001, BR-SQL-010).
+    """
+    from dbconform.sql_conform import (
+        SqlSourceError,
+        UnsupportedDialectError,
+        compare_from_sql,
+        converge_from_sql,
+    )
+    from dbconform.errors import ConformError
+
+    if (expected_sql is None) == (expected_sql_dir is None):
+        typer.echo(
+            "Provide exactly one of --expected-sql or --expected-sql-dir.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    try:
+        plan_result = compare_from_sql(
+            sql_files=expected_sql,
+            sql_dir=expected_sql_dir,
+            target_url=target,
+            target_schema=target_schema,
+            allow_drop_extra_tables=allow_drop_extra_tables,
+            allow_drop_extra_columns=allow_drop_extra_columns,
+        )
+    except SqlSourceError as e:
+        typer.echo(f"SQL source error: {e}", err=True)
+        raise typer.Exit(1)  # noqa: B904
+    except UnsupportedDialectError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(1)  # noqa: B904
+
+    if isinstance(plan_result, ConformError):
+        typer.echo(f"Comparison error: {plan_result}", err=True)
+        raise typer.Exit(1)
+
+    plan = plan_result
+    if not plan.steps:
+        typer.echo("No changes needed. Target schema already matches SQL files.")
+        return
+
+    typer.echo(f"Found {len(plan.steps)} change(s) to apply:")
+    for step in plan.steps:
+        typer.echo(f"  - {step.description}")
+
+    if plan.extra_tables:
+        typer.echo(f"\nExtra tables in DB (not in SQL files): {len(plan.extra_tables)}")
+        for table in plan.extra_tables:
+            typer.echo(f"  - {table}")
+
+    if plan.skipped_steps:
+        typer.echo(f"\nSkipped steps (blocked by safety flags): {len(plan.skipped_steps)}")
+        for skip in plan.skipped_steps:
+            typer.echo(f"  - [{skip.severity.value}] {skip.category.value}: {skip.description}")
+
+    if dry_run:
+        typer.echo("\n--dry-run: No changes applied.")
+        return
+
+    if not apply:
+        confirm = typer.confirm("\nApply these changes?", default=False)
+        if not confirm:
+            typer.echo("Aborted.")
+            raise typer.Exit(0)
+
+    typer.echo("\nApplying changes...")
+
+    try:
+        result = converge_from_sql(
+            sql_files=expected_sql,
+            sql_dir=expected_sql_dir,
+            target_url=target,
+            target_schema=target_schema,
+            allow_drop_extra_tables=allow_drop_extra_tables,
+            allow_drop_extra_columns=allow_drop_extra_columns,
+            emit_log=True,
+            log_file=str(log_file) if log_file else None,
+            raise_on_error=False,
+        )
+    except SqlSourceError as e:
+        typer.echo(f"SQL source error: {e}", err=True)
+        raise typer.Exit(1)  # noqa: B904
+
+    if isinstance(result, ConformError):
+        typer.echo(f"\nConverge failed: {result}", err=True)
+        raise typer.Exit(1)
+
+    typer.echo(f"\nSuccess: Applied {len(result.steps)} change(s).")
+
+
 def main() -> None:
     """Entry point for the dbconform script."""
     app()

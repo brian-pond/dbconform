@@ -65,3 +65,4 @@ Model-side defaults after the fix often look like `'1970-01-01'`. PostgreSQL ref
 ## Related reading
 
 - [02-architecture.md](02-architecture.md) — adapters and internal schema flow.
+- [06-regarding-sql-model-support.md](06-regarding-sql-model-support.md) — SQLModel support scope and testing strategy.

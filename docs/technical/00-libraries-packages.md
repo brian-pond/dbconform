@@ -15,7 +15,7 @@ Single place for dbconform library and package choices: rationale, alternatives,
 
 ## Runtime dependencies
 
-- **SQLAlchemy** (>=2.0): Used for metadata inspection (code models → model-side internal schema) and reflection (database-side internal schema). SQLModel builds on SQLAlchemy; callers may pass either SA or SQLModel models. See [01-functional](../requirements/01-functional.md) (Model frameworks).
+- **SQLAlchemy** (>=2.0): Used for metadata inspection (code models → model-side internal schema) and reflection (database-side internal schema). SQLModel builds on SQLAlchemy; callers may pass either SA or SQLModel models. See [01-functional](../requirements/01-functional.md) (Model frameworks) and [06-regarding-sql-model-support.md](06-regarding-sql-model-support.md).
 
 ## Optional dependencies (integrations)
 

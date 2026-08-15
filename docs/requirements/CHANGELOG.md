@@ -5,6 +5,8 @@ All notable changes to the requirements docs are documented here.
 ## [Unreleased]
 
 ### Added
+- **Raw SQL as Expected schema source (03-raw-sql-expected.md):** New CLI options `--expected-sql` and `--expected-sql-dir` allow raw PostgreSQL DDL files to serve as the Expected schema, enabling dbconform to converge databases for non-Python projects. Uses a scratch schema approach (not scratch database) to parse DDL via PostgreSQL itself, avoiding the complexity of a custom DDL parser. Supports tables, columns, constraints, indexes, ENUM types, and functions. PostgreSQL only; CLI is the primary interface. See BR-SQL-001 through BR-SQL-011.
+
 - **dbt integration (`dbconform[dbt]`):** New optional extra `[dbt]` (requires `pyyaml>=6`). Adds `dbconform.integrations.dbt` submodule with `generate_schema_yml()` library function and `dbconform dbt generate` CLI command. Generates dbt `schema.yml` (version 2) from SQLAlchemy/SQLModel models, mapping `not_null`, `unique`, `relationships` (FK), and column/table descriptions. See 01-functional (dbt integration, BR-DBT-001 – BR-DBT-007).
 
 - **Skipped-step severity:** `SkippedStep` carries `category` and `severity` (`warning` | `error`). Harmful drift (missing model columns/constraints; extra NOT NULL columns without DEFAULT) causes `compare()` / `apply_changes()` to return `ConformError`. Benign drift (nullable extras, column shrink blocked, extra constraints not dropped) emits stderr warnings only. See 01-functional (Skipped steps).

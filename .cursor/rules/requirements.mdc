@@ -16,6 +16,7 @@ Project requirements live under **docs/requirements/**. They are the single sour
 | [00-overview.md](docs/requirements/00-overview.md) | Project context, goals, in-scope, out-of-scope |
 | [01-functional.md](docs/requirements/01-functional.md) | Features, user/API flows, acceptance criteria |
 | [02-non-functional.md](docs/requirements/02-non-functional.md) | Performance, security, deployment, observability |
+| [03-raw-sql-expected.md](docs/requirements/03-raw-sql-expected.md) | Raw PostgreSQL DDL files as Expected schema source |
 | [CHANGELOG.md](docs/requirements/CHANGELOG.md) | Requirement changes and versioning |
 
 ## How to use
