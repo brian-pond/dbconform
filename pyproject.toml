@@ -84,10 +84,8 @@ where = ["src"]
 dbconform = "dbconform.cli:main"
 
 [tool.commitizen]
-version = "1.2.1"
-version_scheme = "semver"
+version_provider = "uv"
 commit = true
+version_scheme = "semver"
 tag = true
-version_files = [
-    "pyproject.toml:^version",
-]
+annotated_tag = true
