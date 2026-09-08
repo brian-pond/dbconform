@@ -1,4 +1,7 @@
 # Requires: uv, git. Install dev tools with: uv sync --extra dev
+# Release increment: make release [BUMP=patch|minor|major]
+
+BUMP ?= patch
 
 .PHONY: check-clean clean-dist build publish release
 
@@ -15,7 +18,7 @@ publish:
 	uv run twine upload dist/*
 
 release: check-clean
-	uv run cz bump --increment patch
+	uv run cz bump --increment $(BUMP)
 	git push --follow-tags
 	$(MAKE) build
 	$(MAKE) publish
